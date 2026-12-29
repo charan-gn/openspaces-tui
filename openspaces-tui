@@ -1199,6 +1199,39 @@ export GIT_TERMINAL_PROMPT=0
 
 log() { printf '==> %s\n' "$*"; }
 
+# `gh codespace ssh -- <command>` runs a non-login shell, so
+# /etc/profile.d/codespaces.sh never loads the Codespace's GitHub token.
+# Load the token and server URL from the secrets file so the Codespace git
+# credential helper can authenticate `git push`.
+CODESPACE_ENV_SECRETS="${CODESPACE_ENV_SECRETS:-/workspaces/.codespaces/shared/.env-secrets}"
+
+load_codespace_git_env() {
+  [ -r "$CODESPACE_ENV_SECRETS" ] || return 0
+  local line key value decoded
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      GITHUB_TOKEN|GITHUB_SERVER_URL|GITHUB_API_URL|GITHUB_GRAPHQL_URL|GITHUB_USER|GITHUB_REPOSITORY)
+        ;;
+      *) continue ;;
+    esac
+    if [ -n "${!key:-}" ] || [ -z "$value" ]; then
+      continue
+    fi
+    decoded="$(printf '%s' "$value" | base64 -d 2>/dev/null || true)"
+    if [ -n "$decoded" ]; then
+      export "$key=$decoded"
+    fi
+  done < "$CODESPACE_ENV_SECRETS"
+}
+
+load_codespace_git_env
+
 WORKSPACES_DIR="${WORKSPACES_DIR:-/workspaces}"
 
 find_repo_root() {

@@ -2843,6 +2843,7 @@ def make_preserve_repo(root: Path, *, branch: str = "feature"):
 def run_preserve_script(mod, repo: Path, home: Path):
     env = remote_env(home)
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["CODESPACE_ENV_SECRETS"] = "/nonexistent/codespace-env-secrets"
     return subprocess.run(
         ["bash", "-s"],
         input=mod.build_remote_preserve_script(),
@@ -2931,6 +2932,56 @@ def test_remote_preserve_script_commits_merges_pushes_and_exports_history(mod):
         assert "Save Codespace changes before replacement" in subjects
 
 
+def test_remote_preserve_script_loads_codespace_github_env_for_push(mod):
+    with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
+        root = Path(td)
+        home, repo, _remote = make_preserve_repo(root, branch="main")
+        (repo / "base.txt").write_text("changed\n")
+        install_fake_opencode(home, FAKE_OPENCODE_HISTORY)
+
+        secrets = root / "env-secrets"
+        secrets.write_text(
+            f"GITHUB_TOKEN={base64.b64encode(b'remote-token').decode()}\n"
+            f"GITHUB_SERVER_URL={base64.b64encode(b'https://github.com').decode()}\n"
+            f"OTHER_SECRET={base64.b64encode(b'ignore-me').decode()}\n",
+            encoding="utf-8",
+        )
+        capture = root / "git-push-env.txt"
+        bindir = root / "bin"
+        bindir.mkdir()
+        real_git = shutil.which("git")
+        assert real_git is not None
+        wrapper = bindir / "git"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "${1:-}" = "push" ]; then\n'
+            '  printf \'%s|%s|%s\\n\' "${GITHUB_TOKEN:-}" '
+            '"${GITHUB_SERVER_URL:-}" "${OTHER_SECRET:-}" > "'
+            + str(capture)
+            + '"\n'
+            "fi\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+        env = remote_env(home, extra_bin=bindir)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["CODESPACE_ENV_SECRETS"] = str(secrets)
+        result = subprocess.run(
+            ["bash", "-s"],
+            input=mod.build_remote_preserve_script(),
+            cwd=repo,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        assert capture.read_text().strip() == "remote-token|https://github.com|"
+        assert "Pushed main to origin." in result.stdout
+
+
 def test_remote_preserve_script_finds_workspace_when_started_from_home(mod):
     with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
         root = Path(td)
@@ -2944,6 +2995,7 @@ def test_remote_preserve_script_finds_workspace_when_started_from_home(mod):
         env = remote_env(home)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["WORKSPACES_DIR"] = str(workspaces)
+        env["CODESPACE_ENV_SECRETS"] = "/nonexistent/codespace-env-secrets"
         # `gh codespace ssh -- <command>` starts in the user's home directory.
         result = subprocess.run(
             ["bash", "-s"],
