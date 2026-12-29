@@ -2931,6 +2931,41 @@ def test_remote_preserve_script_commits_merges_pushes_and_exports_history(mod):
         assert "Save Codespace changes before replacement" in subjects
 
 
+def test_remote_preserve_script_finds_workspace_when_started_from_home(mod):
+    with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
+        root = Path(td)
+        home, repo, _remote = make_preserve_repo(root, branch="main")
+        (repo / "base.txt").write_text("changed from workspace\n")
+        workspaces = root / "workspaces"
+        workspaces.mkdir()
+        workspace = workspaces / "demo"
+        repo.rename(workspace)
+        install_fake_opencode(home, FAKE_OPENCODE_HISTORY)
+        env = remote_env(home)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["WORKSPACES_DIR"] = str(workspaces)
+        # `gh codespace ssh -- <command>` starts in the user's home directory.
+        result = subprocess.run(
+            ["bash", "-s"],
+            input=mod.build_remote_preserve_script(),
+            cwd=home,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        assert f"Saving all changes to main in {workspace}" in result.stdout
+        assert "Pushed main to origin." in result.stdout
+        assert _git(workspace, "symbolic-ref", "--short", "HEAD").stdout.strip() == "main"
+        assert _git(workspace, "status", "--porcelain").stdout == ""
+        exported = mod.extract_history_payload(result.stdout)
+        assert "Session: Test session" in exported
+        assert json.loads(mod.extract_sessions_payload(result.stdout))["sessions"][0][
+            "info"
+        ]["id"] == "ses_test"
+
+
 def test_remote_preserve_script_falls_back_to_sqlite_history(mod):
     with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
         root = Path(td)

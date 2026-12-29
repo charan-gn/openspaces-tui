@@ -1199,11 +1199,29 @@ export GIT_TERMINAL_PROMPT=0
 
 log() { printf '==> %s\n' "$*"; }
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+WORKSPACES_DIR="${WORKSPACES_DIR:-/workspaces}"
+
+find_repo_root() {
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git rev-parse --show-toplevel
+    return 0
+  fi
+  local workspace=""
+  for workspace in "$WORKSPACES_DIR"/*; do
+    [ -d "$workspace" ] || continue
+    if [ -e "$workspace/.git" ] && git -C "$workspace" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git -C "$workspace" rev-parse --show-toplevel
+      return 0
+    fi
+  done
+  return 1
+}
+
+REPO_ROOT="$(find_repo_root || true)"
+if [ -z "$REPO_ROOT" ]; then
   echo "error: this Codespace is not inside a git repository; cannot commit and push changes to main" >&2
   exit 1
 fi
-REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 log "Saving all changes to main in $REPO_ROOT..."
@@ -1449,7 +1467,7 @@ def build_launch_with_draft_command() -> str:
         'export PATH="$HOME/.opencode/bin:$PATH"; '
         'repo_dir=""; '
         'for d in /workspaces/*; do '
-        'if [ -d "$d/.git" ]; then repo_dir="$d"; break; fi; '
+        'if [ -e "$d/.git" ]; then repo_dir="$d"; break; fi; '
         'done; '
         'if [ -n "$repo_dir" ]; then cd "$repo_dir"; fi; '
         f'if [ -s "{history_path}" ]; then '
