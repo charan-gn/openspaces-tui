@@ -1,4 +1,4 @@
-"""Tests for ../codespace-tui.
+"""Tests for ../openspaces-tui.
 
 All tests are hermetic: no GitHub API calls, no real Codespaces, and no real
 OpenCode installation. The TUI tests use Textual's Pilot with a fake service.
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "codespace-tui"
+SCRIPT = Path(__file__).resolve().parents[1] / "openspaces-tui"
 TMP_ROOT = "/tmp/opencode"
 SCOPE_STDERR = (
     'This API operation needs the "codespace" scope. To request it, run: '
@@ -30,7 +30,7 @@ SCOPE_STDERR = (
 
 @pytest.fixture(scope="session")
 def mod():
-    loader = importlib.machinery.SourceFileLoader("codespace_tui_under_test", str(SCRIPT))
+    loader = importlib.machinery.SourceFileLoader("openspaces_tui_under_test", str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

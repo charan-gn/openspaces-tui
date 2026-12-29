@@ -1511,8 +1511,8 @@ def extract_sessions_payload(stdout: str) -> str:
 def default_state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME")
     if base:
-        return Path(base) / "codespace-tui"
-    return Path.home() / ".local" / "state" / "codespace-tui"
+        return Path(base) / "openspaces-tui"
+    return Path.home() / ".local" / "state" / "openspaces-tui"
 
 
 class GitHubService:
@@ -3903,7 +3903,7 @@ class CodespaceApp(App[None]):
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="codespace-tui",
+        prog="openspaces-tui",
         description=(
             "Create a GitHub Codespace, install OpenCode over SSH, refresh PATH, "
             "set the default OpenCode model, and open an SSH shell. Also connects to, "

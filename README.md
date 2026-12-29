@@ -1,4 +1,4 @@
-# codespace-tui
+# openspaces-tui
 
 A terminal UI for creating, connecting to, managing, stopping, and replacing GitHub Codespaces with OpenCode.
 
@@ -12,7 +12,7 @@ A terminal UI for creating, connecting to, managing, stopping, and replacing Git
   4. Deletes the old Codespace and recreates one with the same repository, region, machine, and display name.
   5. Installs OpenCode, imports the exported sessions into the new Codespace, uploads the chat history text, and opens OpenCode with the history pre-filled as the draft prompt.
   - Replacement aborts before deletion if commit, push, or export fails.
-  - Local backups are saved under `$XDG_STATE_HOME/codespace-tui/exports/` or `~/.local/state/codespace-tui/exports/`.
+  - Local backups are saved under `$XDG_STATE_HOME/openspaces-tui/exports/` or `~/.local/state/openspaces-tui/exports/`.
   - Drafts over 100 KB are not passed on the command line; OpenCode receives a pointer to `~/opencode-chat-history.txt` instead.
 - **Stop running**: select one or more running Codespaces and stop them without deleting their data.
 - **Delete**: select one or more Codespaces and delete them after confirmation.
@@ -33,8 +33,8 @@ gh auth refresh -h github.com -s codespace
 ## Usage
 
 ```bash
-./codespace-tui
-./codespace-tui --menu   # open the New codespace picker directly
+./openspaces-tui
+./openspaces-tui --menu   # open the New codespace picker directly
 ```
 
 On the Delete screen, select exactly one Codespace to enable `Replace selected`. Replacement and stop operations ask for confirmation first.
@@ -44,5 +44,5 @@ On the Delete screen, select exactly one Codespace to enable `Replace selected`.
 The test suite is hermetic: it uses fake `gh`/`opencode` commands and Git fixtures, and never creates, starts, stops, or deletes real Codespaces.
 
 ```bash
-python3 -m pytest tests/test_codespace_tui.py -q
+python3 -m pytest tests/test_openspaces_tui.py -q
 ```
