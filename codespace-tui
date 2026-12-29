@@ -1,0 +1,3932 @@
+#!/usr/bin/env python3
+"""TUI for creating, connecting to, managing, and replacing GitHub Codespaces with OpenCode.
+
+Creation flow:
+  1. Pick repository, region, machine (cores) and optional display name.
+  2. Create the Codespace with `gh codespace create`.
+  3. Wait until it is Available.
+  4. SSH in, install OpenCode, refresh PATH, and set the default model.
+  5. Open an interactive SSH shell in the Codespace.
+
+Replacement flow (Delete screen):
+  1. Select exactly one existing Codespace and choose Replace selected.
+  2. Start it if needed, commit all changes to `main`, and push to origin.
+  3. Export its OpenCode chat history as text and its real OpenCode sessions
+     as portable JSON session bundles.
+  4. Delete the old Codespace and create a new one with the same settings.
+  5. Install OpenCode, import the sessions into the new Codespace, copy the
+     history text over, and open OpenCode with the exported text pre-filled as
+     the draft prompt.
+
+Run with `--menu` to jump straight to the region/machine picker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+MODEL = "opencode/deepseek-v4.1-flash-free"
+SCOPE_FIX_CMD = "gh auth refresh -h github.com -s codespace"
+SCOPE_HELP = f'Missing the "codespace" token scope. Run: {SCOPE_FIX_CMD}'
+CUSTOM_REPO = "__custom__"
+LOADING_REPO = "__loading__"
+HISTORY_FILENAME = "opencode-chat-history.txt"
+HISTORY_BEGIN_MARKER = "__OPENCODE_HISTORY_BEGIN__"
+HISTORY_END_MARKER = "__OPENCODE_HISTORY_END__"
+SESSIONS_FILENAME = "opencode-sessions.json"
+SESSIONS_BEGIN_MARKER = "__OPENCODE_SESSIONS_BEGIN__"
+SESSIONS_END_MARKER = "__OPENCODE_SESSIONS_END__"
+EMPTY_SESSIONS_BUNDLE = '{"version": 1, "sessions": []}'
+REPLACEMENT_BRANCH = "main"
+# argv strings on Linux are capped near 128 KiB; pre-fill larger histories only
+# with a pointer to the exported file instead of failing to exec opencode.
+MAX_DRAFT_BYTES = 100_000
+
+# Locations accepted by `gh codespace create --location`.
+REGIONS: list[tuple[str, str]] = [
+    ("EastUs", "East US (EastUs)"),
+    ("SouthEastAsia", "Southeast Asia (SouthEastAsia)"),
+    ("WestEurope", "West Europe (WestEurope)"),
+    ("WestUs2", "West US 2 (WestUs2)"),
+]
+DEFAULT_REGION = "WestEurope"
+
+# Used when the per-repository machines API cannot be queried.
+FALLBACK_MACHINES = [
+    # name, cpus, memory GB, storage GB
+    ("basicLinux32gb", 2, 8, 32),
+    ("standardLinux32gb", 4, 16, 32),
+]
+
+FAILED_STATES = {"Failed", "Error", "Deleted", "Deleting"}
+START_STATES = {"Shutdown"}
+SHUTTING_DOWN_STATE = "ShuttingDown"
+RUNNING_STATES = {"Available", "Starting", "Rebuilding"}
+
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def is_scope_error(text: str) -> bool:
+    return bool(
+        re.search(r'needs the ["\']?codespace["\']? scope', text, re.IGNORECASE)
+        or "auth refresh" in text and "-s codespace" in text
+    )
+
+
+def summarize_error(text: str, limit: int = 500) -> str:
+    clean = strip_ansi(text).strip()
+    lines = [" ".join(line.split()) for line in clean.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    preferred = [line for line in lines if line.startswith(("gh:", "error:", "Error:"))]
+    message = " ".join(preferred[-2:]) if preferred else " ".join(lines[-2:])
+    if len(message) > limit:
+        message = message[: limit - 1] + "…"
+    return message
+
+
+def valid_repo(repo: str) -> bool:
+    return bool(REPO_RE.match(repo.strip()))
+
+
+def format_gb(num_bytes: object) -> Optional[float]:
+    try:
+        value = float(num_bytes)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return value / (1024**3)
+
+
+def format_last_used(value: str, now: Optional[datetime] = None) -> str:
+    if not value:
+        return "never"
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value[:10]
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    seconds = int((now - stamp).total_seconds())
+    if seconds < 0:
+        return "just now"
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    if seconds < 86400 * 14:
+        return f"{seconds // 86400}d ago"
+    return stamp.strftime("%Y-%m-%d")
+
+
+@dataclass(frozen=True)
+class Repo:
+    name: str
+    default_branch: str = ""
+    is_private: bool = False
+
+
+@dataclass(frozen=True)
+class Machine:
+    name: str
+    cpus: int = 0
+    memory_gb: Optional[float] = None
+    storage_gb: Optional[float] = None
+    display_name: str = ""
+
+    @property
+    def label(self) -> str:
+        parts: list[str] = []
+        if self.cpus:
+            parts.append(f"{self.cpus} cores")
+        if self.memory_gb:
+            parts.append(f"{self.memory_gb:g} GB RAM")
+        if self.storage_gb:
+            parts.append(f"{self.storage_gb:g} GB storage")
+        if parts:
+            return f"{', '.join(parts)}  ·  {self.name}"
+        return self.display_name or self.name
+
+
+def fallback_machines() -> list[Machine]:
+    return [
+        Machine(name, cpus=cpus, memory_gb=mem, storage_gb=storage)
+        for name, cpus, mem, storage in FALLBACK_MACHINES
+    ]
+
+
+def machine_from_api(item: dict) -> Optional[Machine]:
+    name = str(item.get("name") or "").strip()
+    if not name:
+        return None
+    try:
+        cpus = int(item.get("cpus") or 0)
+    except (TypeError, ValueError):
+        cpus = 0
+    return Machine(
+        name=name,
+        cpus=cpus,
+        memory_gb=format_gb(item.get("memory_in_bytes")),
+        storage_gb=format_gb(item.get("storage_in_bytes")),
+        display_name=str(item.get("display_name") or ""),
+    )
+
+
+@dataclass(frozen=True)
+class Codespace:
+    name: str
+    repository: str = ""
+    state: str = "Unknown"
+    machine_name: str = ""
+    display_name: str = ""
+    last_used_at: str = ""
+    created_at: str = ""
+
+    @property
+    def machine_short(self) -> str:
+        known = {
+            "basicLinux32gb": "2 cores",
+            "standardLinux32gb": "4 cores",
+        }
+        return known.get(self.machine_name, self.machine_name or "unknown machine")
+
+
+@dataclass(frozen=True)
+class CodespaceDetails:
+    name: str
+    repository: str = ""
+    location: str = ""
+    machine_name: str = ""
+    branch: str = ""
+    display_name: str = ""
+    state: str = ""
+
+
+@dataclass(frozen=True)
+class PreservedHistory:
+    source_codespace: str
+    text: str
+    local_path: str = ""
+    sessions_json: str = ""
+    sessions_path: str = ""
+
+    @property
+    def session_count(self) -> int:
+        """Number of portable OpenCode sessions in ``sessions_json``."""
+        if not self.sessions_json:
+            return 0
+        try:
+            payload = json.loads(self.sessions_json)
+        except (TypeError, ValueError):
+            return 0
+        sessions = payload.get("sessions") if isinstance(payload, dict) else payload
+        return len(sessions) if isinstance(sessions, list) else 0
+
+
+def is_running(codespace: Codespace) -> bool:
+    return codespace.state in RUNNING_STATES
+
+
+@dataclass
+class AuthInfo:
+    logged_in: bool = False
+    user: str = ""
+    host: str = "github.com"
+    scopes: str = ""
+    error: str = ""
+
+
+@dataclass
+class CommandResult:
+    args: tuple[str, ...]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    @property
+    def combined(self) -> str:
+        return "\n".join(part for part in (self.stderr.strip(), self.stdout.strip()) if part)
+
+
+class GHCommandError(RuntimeError):
+    """A `gh` invocation failed."""
+
+    def __init__(self, result: CommandResult, message: Optional[str] = None):
+        self.result = result
+        text = "\n".join(part for part in (result.stderr, result.stdout) if part.strip())
+        if message is None:
+            if is_scope_error(text):
+                message = SCOPE_HELP
+            else:
+                message = summarize_error(text) or (
+                    f"gh {' '.join(result.args[:2])} failed (exit {result.returncode})"
+                )
+        super().__init__(message)
+        self.message = message
+
+
+class SetupError(RuntimeError):
+    """A remote setup step failed."""
+
+
+def friendly_error(exc: BaseException) -> str:
+    if isinstance(exc, (GHCommandError, SetupError)):
+        return str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "gh CLI not found. Install it from https://cli.github.com"
+    return str(exc) or exc.__class__.__name__
+
+
+# Remote script is base64-encoded and piped to `bash -s` over `gh codespace ssh`.
+REMOTE_SETUP_SCRIPT = r'''#!/usr/bin/env bash
+set -euo pipefail
+
+MODEL='opencode/deepseek-v4.1-flash-free'
+INSTALL_DIR="$HOME/.opencode/bin"
+
+log() { printf '==> %s\n' "$*"; }
+
+log "Remote setup on $(uname -s) $(uname -m) as $(id -un 2>/dev/null || printf '%s' "$HOME")"
+
+# 1. Install OpenCode with the official V2 installer if it is not already present.
+if [ -x "$INSTALL_DIR/opencode" ]; then
+  log "OpenCode is already installed at $INSTALL_DIR/opencode"
+else
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "error: curl is required to install OpenCode" >&2
+    exit 1
+  fi
+  log "Installing OpenCode (official V2 installer)..."
+  # Deliberately run without INSTALL_DIR in PATH so the installer records PATH in the shell rc.
+  if ! curl -fsSL https://opencode.ai/v2/install | bash; then
+    echo "error: failed to install OpenCode (download or installer failed)" >&2
+    exit 1
+  fi
+  if [ ! -x "$INSTALL_DIR/opencode" ]; then
+    echo "error: installer finished but $INSTALL_DIR/opencode is missing" >&2
+    exit 1
+  fi
+fi
+
+# 2. Make sure new interactive shells get OpenCode on PATH.
+ensure_path_in_rc() {
+  local shell_name rc line
+  shell_name="$(basename "${SHELL:-bash}")"
+  case "$shell_name" in
+    zsh)
+      rc="$HOME/.zshrc"
+      line='export PATH="$HOME/.opencode/bin:$PATH"'
+      ;;
+    fish)
+      rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      line='fish_add_path "$HOME/.opencode/bin"'
+      ;;
+    *)
+      rc="$HOME/.bashrc"
+      line='export PATH="$HOME/.opencode/bin:$PATH"'
+      ;;
+  esac
+  mkdir -p "$(dirname "$rc")"
+  touch "$rc"
+  if ! grep -q '\.opencode/bin' "$rc" 2>/dev/null; then
+    printf '\n# opencode\n%s\n' "$line" >> "$rc"
+    log "Added OpenCode to PATH in $rc"
+  else
+    log "OpenCode PATH is already configured in $rc"
+  fi
+}
+ensure_path_in_rc
+
+# Refresh PATH for the current script and verify OpenCode works.
+export PATH="$INSTALL_DIR:$PATH"
+hash -r
+if ! command -v opencode >/dev/null 2>&1; then
+  echo "error: OpenCode was installed but was not found on PATH" >&2
+  exit 1
+fi
+log "OpenCode ready: $(opencode --version 2>&1 | head -n 1) ($(command -v opencode))"
+
+# Check that a brand-new interactive shell sees OpenCode after the PATH refresh.
+user_shell="${SHELL:-/bin/bash}"
+if [ -x "$user_shell" ]; then
+  fresh_path=""
+  if command -v timeout >/dev/null 2>&1; then
+    fresh_path="$(timeout 10 "$user_shell" -ic 'command -v opencode' </dev/null 2>/dev/null | tail -n 1 || true)"
+  else
+    fresh_path="$("$user_shell" -ic 'command -v opencode' </dev/null 2>/dev/null | tail -n 1 || true)"
+  fi
+  if [ -n "$fresh_path" ]; then
+    log "Shell refresh verified: new shell finds opencode at $fresh_path"
+  else
+    log "Shell PATH updated in rc; interactive shell check was inconclusive"
+  fi
+fi
+
+# 3. Set the default model while preserving any existing OpenCode configuration.
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$CONFIG_DIR"
+CONFIG_FILES=()
+for candidate in "$CONFIG_DIR/opencode.json" "$CONFIG_DIR/opencode.jsonc"; do
+  if [ -f "$candidate" ]; then
+    CONFIG_FILES+=("$candidate")
+  fi
+done
+
+created_config=false
+if [ "${#CONFIG_FILES[@]}" -eq 0 ]; then
+  CONFIG_FILE="$CONFIG_DIR/opencode.json"
+  cat > "$CONFIG_FILE" <<'JSON'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode/deepseek-v4.1-flash-free"
+}
+JSON
+  CONFIG_FILES=("$CONFIG_FILE")
+  created_config=true
+  log "Created $CONFIG_FILE"
+else
+  log "Updating existing OpenCode config: ${CONFIG_FILES[*]}"
+fi
+
+if [ "$created_config" = "false" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    for cfg in "${CONFIG_FILES[@]}"; do
+      python3 - "$MODEL" "$cfg" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+model, path_arg = sys.argv[1], sys.argv[2]
+path = Path(path_arg)
+
+
+def parse_string(text, i):
+    j = i + 1
+    n = len(text)
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        j += 1
+    raise ValueError("unterminated string")
+
+
+def skip_trivia(text, i):
+    n = len(text)
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated block comment")
+            i = end + 2
+        else:
+            break
+    return i
+
+
+def value_end(text, i):
+    n = len(text)
+    if i >= n:
+        raise ValueError("missing value")
+    if text[i] == '"':
+        return parse_string(text, i)
+    if text[i] in "{[":
+        depth = 0
+        j = i
+        while j < n:
+            ch = text[j]
+            if ch == '"':
+                j = parse_string(text, j)
+                continue
+            if text.startswith("//", j):
+                nl = text.find("\n", j)
+                j = n if nl == -1 else nl + 1
+                continue
+            if text.startswith("/*", j):
+                end = text.find("*/", j + 2)
+                if end == -1:
+                    raise ValueError("unterminated block comment")
+                j = end + 2
+                continue
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        raise ValueError("unterminated container")
+    j = i
+    while j < n and text[j] not in ",}] \t\r\n/":
+        j += 1
+    if j == i:
+        raise ValueError("invalid value")
+    return j
+
+
+def find_model(text):
+    n = len(text)
+    i = skip_trivia(text, 0)
+    if i >= n or text[i] != "{":
+        raise ValueError("top-level config must be an object")
+    i += 1
+    while True:
+        i = skip_trivia(text, i)
+        if i >= n:
+            raise ValueError("unterminated object")
+        if text[i] == "}":
+            return None
+        if text[i] != '"':
+            raise ValueError("expected a property name")
+        key_end = parse_string(text, i)
+        key = json.loads(text[i:key_end])
+        i = skip_trivia(text, key_end)
+        if i >= n or text[i] != ":":
+            raise ValueError("expected ':'")
+        i = skip_trivia(text, i + 1)
+        start = i
+        end = value_end(text, i)
+        if key == "model":
+            return start, end
+        i = skip_trivia(text, end)
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        if i < n and text[i] == "}":
+            return None
+        raise ValueError("expected ',' or '}'")
+
+
+def last_significant(text, limit):
+    i = 0
+    last = None
+    while i < limit:
+        if text[i] == '"':
+            end = parse_string(text, i)
+            last = end - 1
+            i = end
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = limit if nl == -1 or nl >= limit else nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated block comment")
+            i = end + 2
+        elif text[i].isspace():
+            i += 1
+        else:
+            last = i
+            i += 1
+    return last
+
+
+def strip_jsonc(text):
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            end = parse_string(text, i)
+            out.append(text[i:end])
+            i = end
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                i = n
+            else:
+                out.append("\n")
+                i = nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated block comment")
+            out.append(" ")
+            i = end + 2
+        elif ch == "," and (lambda j: j < n and text[j] in "}]")(skip_trivia(text, i + 1)):
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def top_level_close(text):
+    n = len(text)
+    i = skip_trivia(text, 0)
+    if i >= n or text[i] != "{":
+        raise ValueError("top-level config must be an object")
+    depth = 1
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i = parse_string(text, i)
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated block comment")
+            i = end + 2
+        else:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+            i += 1
+    raise ValueError("unterminated object")
+
+
+raw = path.read_text(encoding="utf-8")
+try:
+    parsed = json.loads(strip_jsonc(raw))
+except Exception as exc:
+    print(f"error: cannot parse {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(parsed, dict):
+    print(f"error: {path} must contain a JSON object", file=sys.stderr)
+    sys.exit(1)
+
+quoted = json.dumps(model)
+span = find_model(raw)
+if span is not None:
+    start, end = span
+    updated = raw[:start] + quoted + raw[end:]
+else:
+    close = top_level_close(raw)
+    obj_start = skip_trivia(raw, 0)
+    last = last_significant(raw, close)
+    has_props = last is not None and last > obj_start
+    line_start = raw.rfind("\n", 0, close) + 1
+    own_line = raw[line_start:close].strip() == ""
+    close_indent = raw[line_start:close] if own_line else ""
+    prop_indent = close_indent + "  "
+    if not has_props:
+        if own_line:
+            updated = (
+                raw[:line_start]
+                + prop_indent
+                + '"model": '
+                + quoted
+                + "\n"
+                + raw[line_start:]
+            )
+        else:
+            head = raw[:close].rstrip()
+            gap = raw[len(head):close]
+            updated = head + '"model": ' + quoted + gap + raw[close:]
+    elif raw[last] == ",":
+        updated = (
+            raw[: last + 1]
+            + "\n"
+            + prop_indent
+            + '"model": '
+            + quoted
+            + raw[last + 1 :]
+        )
+    else:
+        updated = (
+            raw[: last + 1]
+            + ",\n"
+            + prop_indent
+            + '"model": '
+            + quoted
+            + raw[last + 1 :]
+        )
+
+try:
+    checked = json.loads(strip_jsonc(updated))
+except Exception as exc:
+    print(f"error: updated config would be invalid: {exc}", file=sys.stderr)
+    sys.exit(1)
+if checked.get("model") != model:
+    print("error: failed to verify updated model setting", file=sys.stderr)
+    sys.exit(1)
+
+mode = os.stat(path).st_mode & 0o7777
+path.write_text(updated, encoding="utf-8")
+os.chmod(path, mode)
+print(f"==> Set model to {model} in {path}")
+PY
+    done
+  elif command -v jq >/dev/null 2>&1; then
+    for cfg in "${CONFIG_FILES[@]}"; do
+      tmp_cfg="$(mktemp)"
+      if jq --arg model "$MODEL" '.model = $model' "$cfg" > "$tmp_cfg"; then
+        mv "$tmp_cfg" "$cfg"
+        log "Set model to $MODEL in $cfg"
+      else
+        rm -f "$tmp_cfg"
+        echo "error: could not update $cfg with jq (JSONC comments are not supported)" >&2
+        exit 1
+      fi
+    done
+  else
+    echo "error: python3 or jq is required to update existing OpenCode config" >&2
+    exit 1
+  fi
+else
+  log "Set model to $MODEL in $CONFIG_FILE"
+fi
+
+log "Default model: $MODEL"
+log "Done."
+'''
+
+
+def build_remote_setup_script() -> str:
+    return REMOTE_SETUP_SCRIPT
+
+
+def build_remote_setup_command() -> str:
+    payload = base64.b64encode(build_remote_setup_script().encode("utf-8")).decode("ascii")
+    # Passed as a single argument to `gh codespace ssh ... -- <command>` so OpenSSH sends
+    # one remote command string to the Codespace shell.
+    return f"printf %s {payload} | base64 -d | bash -s"
+
+
+# Remote helper used before deleting a Codespace during "Replace selected".
+# It is embedded in bash and tries the OpenCode CLI first, then falls back to
+# reading the local SQLite database directly.
+REMOTE_HISTORY_EXPORTER_PY = r'''
+import datetime
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+output_path = Path(sys.argv[1])
+home = Path.home()
+sessions_output_path = (
+    Path(sys.argv[2]) if len(sys.argv) > 2 else home / "opencode-sessions.json"
+)
+
+def find_opencode():
+    candidates = [home / ".opencode" / "bin" / "opencode"]
+    which = shutil.which("opencode")
+    if which:
+        candidates.append(Path(which))
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return str(candidate)
+        except OSError:
+            pass
+    return ""
+
+def run_oc(oc, args, cwd=None, timeout=60):
+    env = dict(os.environ)
+    env.setdefault("OPENCODE_DISABLE_AUTOUPDATE", "1")
+    try:
+        return subprocess.run(
+            [oc] + args,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+
+def export_session(oc, sid, directory):
+    cwd = directory if directory and Path(directory).is_dir() else str(Path.cwd())
+    for prefix in ([], ["--standalone"]):
+        result = run_oc(
+            oc,
+            prefix + ["session", "export", sid],
+            cwd=cwd,
+            timeout=60,
+        )
+        if result is None or result.returncode != 0:
+            continue
+        try:
+            parsed = json.loads(result.stdout or "null")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+def data_dir():
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "opencode"
+    return home / ".local" / "share" / "opencode"
+
+def format_timestamp(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return "unknown"
+    if number > 10000000000:
+        number /= 1000.0
+    try:
+        stamp = datetime.datetime.fromtimestamp(number, datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
+    return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+def created_sort_value(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+def collect_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, str):
+            return text
+    return ""
+
+def truncate(text, limit=4000):
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n... [truncated]"
+
+def render_tool(name, state):
+    lines = ["[tool: " + (name or "unknown") + "]"]
+    if isinstance(state, dict):
+        inp = state.get("input")
+        if inp is not None:
+            if isinstance(inp, str):
+                lines.append("input: " + inp)
+            else:
+                try:
+                    lines.append("input: " + json.dumps(inp, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    lines.append("input: " + str(inp))
+        out = collect_text(state.get("content"))
+        if not out and state.get("output") is not None:
+            out = collect_text(state.get("output"))
+        if out:
+            lines.append("output:")
+            lines.append(truncate(out))
+    return lines
+
+def format_model(value):
+    if isinstance(value, dict):
+        provider = str(value.get("providerID") or value.get("provider") or "")
+        model_id = str(value.get("id") or value.get("model") or "")
+        if not provider and not model_id and value.get("name"):
+            return str(value.get("name"))
+        return (provider + "/" if provider else "") + model_id
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return format_model(parsed)
+        return text
+    if value:
+        return str(value)
+    return ""
+
+def render_export_data(data):
+    lines = []
+    title = ""
+    model_text = ""
+    info = data.get("info") if isinstance(data, dict) else {}
+    if not isinstance(info, dict):
+        info = {}
+    title = str(info.get("title") or "")
+    model_text = format_model(info.get("model"))
+    messages = data.get("messages") if isinstance(data, dict) else []
+    if not isinstance(messages, list):
+        messages = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        mtype = str(msg.get("type") or "")
+        if mtype == "user":
+            lines.append("[user]")
+            text = str(msg.get("text") or "")
+            lines.append(text if text else "(empty message)")
+            files = msg.get("files")
+            if isinstance(files, list) and files:
+                rendered = []
+                for item in files:
+                    if isinstance(item, dict):
+                        rendered.append(str(item.get("path") or item.get("name") or item))
+                    else:
+                        rendered.append(str(item))
+                lines.append("Files: " + ", ".join(rendered))
+            lines.append("")
+        elif mtype == "assistant":
+            label = "assistant"
+            agent = str(msg.get("agent") or "")
+            if agent:
+                label += " (" + agent + ")"
+            lines.append("[" + label + "]")
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = str(part.get("type") or "")
+                    if ptype == "text":
+                        text = str(part.get("text") or "")
+                        if text:
+                            lines.append(text)
+                    elif ptype == "reasoning":
+                        text = str(part.get("text") or "")
+                        if text:
+                            lines.append("[reasoning]")
+                            lines.append(text)
+                    elif ptype == "tool":
+                        lines.extend(render_tool(str(part.get("name") or ""), part.get("state")))
+                    elif ptype == "file":
+                        filename = part.get("filename") or part.get("path") or part.get("url")
+                        if filename:
+                            lines.append("[file] " + str(filename))
+            elif isinstance(content, str) and content:
+                lines.append(content)
+            elif msg.get("text"):
+                lines.append(str(msg.get("text")))
+            lines.append("")
+    return title, model_text, lines
+
+def render_db_session(conn, session):
+    lines = []
+    sid = session["id"]
+    try:
+        message_rows = conn.execute(
+            "select id, data from message where session_id=? order by time_created, id",
+            (sid,),
+        ).fetchall()
+    except Exception:
+        return lines
+    for mid, raw in message_rows:
+        try:
+            message = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or message.get("type") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content_lines = []
+        try:
+            part_rows = conn.execute(
+                "select data from part where message_id=? order by time_created, id",
+                (mid,),
+            ).fetchall()
+        except Exception:
+            part_rows = []
+        for (raw_part,) in part_rows:
+            try:
+                part = json.loads(raw_part or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type") or "")
+            if ptype == "text":
+                text = str(part.get("text") or "")
+                if text:
+                    content_lines.append(text)
+            elif ptype == "reasoning":
+                text = str(part.get("text") or "")
+                if text:
+                    content_lines.append("[reasoning]")
+                    content_lines.append(text)
+            elif ptype == "tool":
+                content_lines.extend(render_tool(str(part.get("name") or ""), part.get("state")))
+            elif ptype == "file":
+                filename = part.get("filename") or part.get("path") or part.get("url")
+                if filename:
+                    content_lines.append("[file] " + str(filename))
+        if not content_lines and message.get("text"):
+            content_lines.append(str(message.get("text")))
+        lines.append("[" + role + "]")
+        if content_lines:
+            lines.extend(content_lines)
+        else:
+            lines.append("(empty message)")
+        lines.append("")
+    return lines
+
+def candidate_dirs():
+    result = []
+    def add(path):
+        try:
+            if not Path(path).is_dir():
+                return
+            resolved = str(Path(path).resolve())
+        except OSError:
+            return
+        if resolved not in result:
+            result.append(str(path))
+    add(Path.cwd())
+    workspaces = Path("/workspaces")
+    if workspaces.is_dir():
+        try:
+            children = sorted(workspaces.iterdir())
+        except OSError:
+            children = []
+        for child in children[:10]:
+            if child.is_dir():
+                add(child)
+    add(home)
+    return result[:12]
+
+sessions = {}
+
+def add_session(meta):
+    if not isinstance(meta, dict):
+        return
+    sid = str(meta.get("id") or "").strip()
+    if not sid:
+        return
+    entry = sessions.setdefault(sid, {"id": sid})
+    for key in ("title", "created", "updated", "directory", "model"):
+        value = meta.get(key)
+        if value not in (None, ""):
+            entry[key] = value
+
+db_conn = None
+db_path = data_dir() / "opencode.db"
+if db_path.is_file():
+    try:
+        db_conn = sqlite3.connect("file:" + str(db_path) + "?mode=ro", uri=True, timeout=5)
+        try:
+            rows = db_conn.execute(
+                "select id, title, time_created, time_updated, directory, model from session"
+            ).fetchall()
+        except Exception:
+            rows = db_conn.execute(
+                "select id, title, time_created from session"
+            ).fetchall()
+        for row in rows:
+            if len(row) >= 6:
+                add_session({
+                    "id": row[0],
+                    "title": row[1],
+                    "created": row[2],
+                    "updated": row[3],
+                    "directory": row[4],
+                    "model": row[5],
+                })
+            else:
+                add_session({"id": row[0], "title": row[1], "created": row[2]})
+    except Exception:
+        db_conn = None
+
+opencode_bin = find_opencode()
+if not sessions and opencode_bin:
+    for cwd in candidate_dirs():
+        listed = None
+        for prefix in ([], ["--standalone"]):
+            result = run_oc(
+                opencode_bin,
+                prefix
+                + ["session", "list", "--format", "json", "--max-count", "10000"],
+                cwd=cwd,
+                timeout=45,
+            )
+            if result is None or result.returncode != 0:
+                continue
+            try:
+                parsed = json.loads(result.stdout or "[]")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, list):
+                listed = parsed
+                break
+        if not listed:
+            continue
+        for item in listed:
+            if isinstance(item, dict):
+                add_session({
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "created": item.get("created") or item.get("time_created"),
+                    "updated": item.get("updated") or item.get("time_updated"),
+                    "directory": item.get("directory"),
+                    "model": item.get("model"),
+                })
+
+ordered = sorted(
+    sessions.values(),
+    key=lambda item: (created_sort_value(item.get("created")), str(item.get("id"))),
+    reverse=True,
+)
+
+out_lines = [
+    "OpenCode chat history export",
+    "Source Codespace host: " + socket.gethostname(),
+    "Exported at: " + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    "Sessions: " + str(len(ordered)),
+    "",
+]
+if not ordered:
+    out_lines.append("No OpenCode chat sessions were found in this Codespace.")
+    out_lines.append("")
+
+session_exports = []
+for session in ordered:
+    sid = session["id"]
+    title = str(session.get("title") or "Untitled session")
+    session_model_text = format_model(session.get("model"))
+    model_text = session_model_text
+    body_lines = []
+    exported = None
+    if opencode_bin:
+        exported = export_session(opencode_bin, sid, session.get("directory"))
+    if exported is not None:
+        session_exports.append(exported)
+        exported_title, exported_model_text, body_lines = render_export_data(exported)
+        if exported_title:
+            title = exported_title
+        if exported_model_text:
+            model_text = exported_model_text
+    elif db_conn is not None:
+        try:
+            body_lines = render_db_session(db_conn, session)
+        except Exception:
+            body_lines = []
+    out_lines.append("=" * 72)
+    out_lines.append("Session: " + title)
+    out_lines.append("ID: " + sid)
+    created = format_timestamp(session.get("created"))
+    if created != "unknown":
+        out_lines.append("Created: " + created)
+    updated = format_timestamp(session.get("updated"))
+    if updated != "unknown":
+        out_lines.append("Updated: " + updated)
+    directory = str(session.get("directory") or "")
+    if directory:
+        out_lines.append("Directory: " + directory)
+    if model_text:
+        out_lines.append("Model: " + model_text)
+    out_lines.append("-" * 72)
+    if body_lines:
+        out_lines.extend(body_lines)
+    else:
+        out_lines.append("(No messages were exported for this session.)")
+        out_lines.append("")
+
+try:
+    output_path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+    sessions_bundle = {
+        "version": 1,
+        "sessions": session_exports,
+    }
+    sessions_output_path.write_text(
+        json.dumps(sessions_bundle, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+except OSError as exc:
+    print("error: failed to write OpenCode export files: " + str(exc), file=sys.stderr)
+    sys.exit(1)
+
+missing_exports = len(ordered) - len(session_exports)
+if missing_exports:
+    print(
+        "warning: "
+        + str(missing_exports)
+        + " OpenCode session(s) could not be exported as portable session JSON; "
+        "their transcript text is still included in the chat history export.",
+        file=sys.stderr,
+    )
+'''
+
+REMOTE_PRESERVE_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
+set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
+
+log() { printf '==> %s\n' "$*"; }
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "error: this Codespace is not inside a git repository; cannot commit and push changes to main" >&2
+  exit 1
+fi
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+log "Saving all changes to main in $REPO_ROOT..."
+
+current_branch="$(git symbolic-ref --quiet --short HEAD || true)"
+
+git add -A
+if git diff --cached --quiet; then
+  log "No uncommitted changes to commit."
+else
+  commit_message="Save Codespace changes before replacement ($(date -u '+%Y-%m-%d %H:%M:%S UTC'))"
+  git commit -m "$commit_message"
+  log "Committed changes: $(git rev-parse --short HEAD)"
+fi
+work_commit="$(git rev-parse HEAD)"
+
+if [ "$current_branch" != "main" ]; then
+  log "Switching from ${current_branch:-detached HEAD} to main..."
+  if git show-ref --verify --quiet refs/heads/main; then
+    git checkout main
+  elif git show-ref --verify --quiet refs/remotes/origin/main; then
+    git checkout -b main --track origin/main
+  else
+    git checkout -b main
+  fi
+  if ! git merge --no-edit "$work_commit"; then
+    echo "error: could not merge ${current_branch:-detached HEAD} into main; resolve conflicts and try again" >&2
+    exit 1
+  fi
+fi
+
+log "Pushing main to origin..."
+git push origin main
+log "Pushed main to origin."
+
+HISTORY_FILE="$HOME/opencode-chat-history.txt"
+SESSIONS_FILE="$HOME/opencode-sessions.json"
+export OPENCODE_DISABLE_AUTOUPDATE=1
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 is required to export OpenCode chat history" >&2
+  exit 1
+fi
+if ! python3 - "$HISTORY_FILE" "$SESSIONS_FILE" <<'OPENCODE_HISTORY_PY'
+__HISTORY_EXPORTER_PY__
+OPENCODE_HISTORY_PY
+then
+  echo "error: failed to export OpenCode chat history and sessions" >&2
+  exit 1
+fi
+log "Exported OpenCode chat history to $HISTORY_FILE"
+log "Exported portable OpenCode session data to $SESSIONS_FILE"
+
+printf '%s\n' '__OPENCODE_HISTORY_BEGIN__'
+base64 < "$HISTORY_FILE"
+printf '%s\n' '__OPENCODE_HISTORY_END__'
+printf '%s\n' '__OPENCODE_SESSIONS_BEGIN__'
+base64 < "$SESSIONS_FILE"
+printf '%s\n' '__OPENCODE_SESSIONS_END__'
+'''
+
+REMOTE_IMPORT_SESSIONS_PY = r'''
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+bundle_path = Path(sys.argv[1])
+home = Path.home()
+
+def find_opencode():
+    candidates = [home / ".opencode" / "bin" / "opencode"]
+    which = shutil.which("opencode")
+    if which:
+        candidates.append(Path(which))
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return str(candidate)
+        except OSError:
+            pass
+    return ""
+
+def find_repo_dir():
+    cwd = Path.cwd()
+    if (cwd / ".git").exists():
+        return cwd
+    workspaces = Path("/workspaces")
+    if workspaces.is_dir():
+        try:
+            children = sorted(workspaces.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                if child.is_dir() and (child / ".git").exists():
+                    return child
+            except OSError:
+                pass
+    return cwd
+
+def run_import(oc, session_path, repo_dir):
+    env = dict(os.environ)
+    env.setdefault("OPENCODE_DISABLE_AUTOUPDATE", "1")
+    last_error = "import failed"
+    for prefix in (["--standalone"], []):
+        args = prefix + [
+            "session",
+            "import",
+            str(session_path),
+            "--directory",
+            str(repo_dir),
+        ]
+        try:
+            result = subprocess.run(
+                [oc] + args,
+                cwd=str(repo_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except Exception as exc:
+            last_error = str(exc)
+            continue
+        if result.returncode == 0:
+            return True, ""
+        detail = (result.stderr or result.stdout or "").strip()
+        if detail:
+            last_error = detail
+    return False, last_error
+
+try:
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print("error: could not read OpenCode sessions bundle: " + str(exc), file=sys.stderr)
+    sys.exit(1)
+
+sessions = bundle.get("sessions") if isinstance(bundle, dict) else bundle
+if not isinstance(sessions, list):
+    print("error: OpenCode sessions bundle has no sessions list", file=sys.stderr)
+    sys.exit(1)
+sessions = [item for item in sessions if isinstance(item, dict)]
+if not sessions:
+    print("==> No OpenCode sessions to import.")
+    sys.exit(0)
+
+opencode = find_opencode()
+if not opencode:
+    print("error: opencode binary not found; cannot import OpenCode sessions", file=sys.stderr)
+    sys.exit(1)
+repo_dir = find_repo_dir()
+print("==> Importing " + str(len(sessions)) + " OpenCode session(s) into " + str(repo_dir) + "...", flush=True)
+
+failures = []
+with tempfile.TemporaryDirectory(prefix="opencode-session-import-") as tmpdir:
+    for index, session in enumerate(sessions, 1):
+        info = session.get("info") if isinstance(session.get("info"), dict) else {}
+        sid = str(info.get("id") or "")
+        title = " ".join(str(info.get("title") or sid or f"session {index}").split())
+        label = title + (" (" + sid + ")" if sid else "")
+        session_path = Path(tmpdir) / f"session-{index}.json"
+        session_path.write_text(json.dumps(session, ensure_ascii=False), encoding="utf-8")
+        ok, error = run_import(opencode, session_path, repo_dir)
+        if ok:
+            print("Imported OpenCode session: " + label, flush=True)
+        else:
+            failures.append(label)
+            print(
+                "error: failed to import OpenCode session " + label + ": " + error,
+                file=sys.stderr,
+                flush=True,
+            )
+
+if failures:
+    print(
+        "error: imported "
+        + str(len(sessions) - len(failures))
+        + " of "
+        + str(len(sessions))
+        + " OpenCode session(s)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print("==> Migrated " + str(len(sessions)) + " OpenCode session(s).")
+'''
+
+REMOTE_IMPORT_SESSIONS_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
+set -euo pipefail
+export OPENCODE_DISABLE_AUTOUPDATE=1
+SESSIONS_FILE="$HOME/opencode-sessions.json"
+if [ ! -f "$SESSIONS_FILE" ]; then
+  echo "error: OpenCode sessions file not found at $SESSIONS_FILE" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 is required to import OpenCode sessions" >&2
+  exit 1
+fi
+if ! python3 - "$SESSIONS_FILE" <<'OPENCODE_SESSIONS_IMPORT_PY'
+__IMPORT_SESSIONS_PY__
+OPENCODE_SESSIONS_IMPORT_PY
+then
+  echo "error: failed to import OpenCode sessions" >&2
+  exit 1
+fi
+'''
+
+
+def build_remote_preserve_script() -> str:
+    return REMOTE_PRESERVE_SCRIPT_TEMPLATE.replace(
+        "__HISTORY_EXPORTER_PY__", REMOTE_HISTORY_EXPORTER_PY.strip("\n")
+    )
+
+
+def build_remote_import_sessions_script() -> str:
+    return REMOTE_IMPORT_SESSIONS_SCRIPT_TEMPLATE.replace(
+        "__IMPORT_SESSIONS_PY__", REMOTE_IMPORT_SESSIONS_PY.strip("\n")
+    )
+
+
+def build_remote_import_sessions_command() -> str:
+    payload = base64.b64encode(build_remote_import_sessions_script().encode("utf-8")).decode(
+        "ascii"
+    )
+    return f"printf %s {payload} | base64 -d | bash -s"
+
+
+def build_remote_preserve_command() -> str:
+    payload = base64.b64encode(build_remote_preserve_script().encode("utf-8")).decode("ascii")
+    return f"printf %s {payload} | base64 -d | bash -s"
+
+
+def build_launch_with_draft_command() -> str:
+    history_path = f"$HOME/{HISTORY_FILENAME}"
+    too_large_message = (
+        f"OpenCode chat history is larger than {MAX_DRAFT_BYTES} bytes and could not be "
+        f"pre-filled as a draft. It was saved to ~/{HISTORY_FILENAME}."
+    )
+    return (
+        'export PATH="$HOME/.opencode/bin:$PATH"; '
+        'repo_dir=""; '
+        'for d in /workspaces/*; do '
+        'if [ -d "$d/.git" ]; then repo_dir="$d"; break; fi; '
+        'done; '
+        'if [ -n "$repo_dir" ]; then cd "$repo_dir"; fi; '
+        f'if [ -s "{history_path}" ]; then '
+        f'history_size="$(wc -c < "{history_path}" | tr -d "[:space:]")"; '
+        f'if [ "$history_size" -le {MAX_DRAFT_BYTES} ]; then '
+        f'exec opencode --prompt "$(cat "{history_path}")"; '
+        f'else exec opencode --prompt "{too_large_message}"; fi; '
+        "else exec opencode; fi"
+    )
+
+
+def build_launch_with_draft_remote_command() -> str:
+    # OpenSSH joins remote command arguments with spaces, so send one properly
+    # quoted argument to `bash -lc` to keep the script intact (and keep the PTY
+    # as stdin so interactive OpenCode can run).
+    return f"bash -lc {shlex.quote(build_launch_with_draft_command())}"
+
+
+def _extract_base64_payload(
+    stdout: str, begin_marker: str, end_marker: str, label: str
+) -> str:
+    start = stdout.rfind(begin_marker)
+    if start == -1:
+        raise ValueError(f"{label} begin marker not found")
+    start += len(begin_marker)
+    end = stdout.find(end_marker, start)
+    if end == -1:
+        raise ValueError(f"{label} end marker not found")
+    compact = re.sub(r"\s+", "", stdout[start:end])
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except Exception as exc:
+        raise ValueError(f"invalid {label} payload: {exc}") from exc
+    return raw.decode("utf-8", "replace")
+
+
+def extract_history_payload(stdout: str) -> str:
+    """Decode the base64 chat-history payload delimited by the remote markers."""
+    return _extract_base64_payload(
+        stdout, HISTORY_BEGIN_MARKER, HISTORY_END_MARKER, "chat history"
+    )
+
+
+def extract_sessions_payload(stdout: str) -> str:
+    """Decode and validate the base64 OpenCode session bundle markers."""
+    raw = _extract_base64_payload(
+        stdout, SESSIONS_BEGIN_MARKER, SESSIONS_END_MARKER, "OpenCode sessions"
+    )
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid OpenCode sessions JSON: {exc}") from exc
+    sessions = payload.get("sessions") if isinstance(payload, dict) else payload
+    if not isinstance(sessions, list):
+        raise ValueError("OpenCode sessions bundle has no sessions list")
+    return raw
+
+
+def default_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME")
+    if base:
+        return Path(base) / "codespace-tui"
+    return Path.home() / ".local" / "state" / "codespace-tui"
+
+
+class GitHubService:
+    """Async wrapper around the `gh` CLI used by the TUI."""
+
+    def __init__(
+        self,
+        gh: str = "gh",
+        *,
+        sleep: Callable[[float], object] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        state_dir: Optional[Path | str] = None,
+    ):
+        self.gh = gh
+        self._sleep = sleep
+        self._clock = clock
+        self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+
+    async def _run(
+        self,
+        *args: str,
+        timeout: Optional[float] = 60.0,
+        on_output: Optional[Callable[[str], None]] = None,
+        input_data: Optional[bytes] = None,
+    ) -> CommandResult:
+        argv = tuple(args)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.gh,
+                *argv,
+                stdin=asyncio.subprocess.PIPE
+                if input_data is not None
+                else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            return CommandResult(
+                argv, 127, "", "gh CLI not found on PATH. Install it from https://cli.github.com"
+            )
+
+        if on_output is None:
+            try:
+                coro = proc.communicate(input_data)
+                out_b, err_b = await (asyncio.wait_for(coro, timeout) if timeout else coro)
+                return CommandResult(
+                    argv,
+                    proc.returncode if proc.returncode is not None else 1,
+                    out_b.decode("utf-8", "replace"),
+                    err_b.decode("utf-8", "replace"),
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return CommandResult(argv, 124, "", f"Command timed out after {timeout:g}s")
+            except asyncio.CancelledError:
+                proc.kill()
+                await proc.wait()
+                raise
+
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        async def read_stream(stream: asyncio.StreamReader, chunks: list[str], forward: bool) -> None:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace")
+                chunks.append(text)
+                if forward and on_output is not None:
+                    clean = strip_ansi(text).rstrip("\r\n")
+                    if clean:
+                        on_output(clean)
+
+        if input_data is not None and proc.stdin is not None:
+            proc.stdin.write(input_data)
+            await proc.stdin.drain()
+            proc.stdin.close()
+
+        tasks = [
+            asyncio.create_task(read_stream(proc.stdout, out_chunks, True)),
+            asyncio.create_task(read_stream(proc.stderr, err_chunks, True)),
+            asyncio.create_task(proc.wait()),
+        ]
+        try:
+            gathered = asyncio.gather(*tasks)
+            await (asyncio.wait_for(gathered, timeout) if timeout else gathered)
+            rc = proc.returncode if proc.returncode is not None else 1
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            rc = 124
+            err_chunks.append(f"\nCommand timed out after {timeout:g}s\n")
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.wait()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return CommandResult(argv, rc, "".join(out_chunks), "".join(err_chunks))
+
+    @staticmethod
+    def _parse_json(result: CommandResult):
+        try:
+            return json.loads(result.stdout or "null")
+        except ValueError as exc:
+            raise GHCommandError(result, f"Could not parse gh JSON output: {exc}") from exc
+
+    async def check_auth(self) -> AuthInfo:
+        result = await self._run("auth", "status", "--json", "hosts", timeout=20)
+        text = result.combined
+        if result.returncode == 127:
+            return AuthInfo(error="gh CLI not found on PATH. Install it from https://cli.github.com")
+        if result.ok:
+            try:
+                payload = json.loads(result.stdout or "{}")
+                hosts = payload.get("hosts") or {}
+                accounts: list[tuple[str, dict]] = []
+                for host, entries in hosts.items():
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            if isinstance(entry, dict):
+                                accounts.append((host, entry))
+                active = next((item for item in accounts if item[1].get("active")), None)
+                if active is None:
+                    active = next(
+                        (item for item in accounts if item[1].get("state") == "success"), None
+                    )
+                if active is not None:
+                    host, entry = active
+                    return AuthInfo(
+                        logged_in=True,
+                        user=str(entry.get("login") or ""),
+                        host=str(host),
+                        scopes=str(entry.get("scopes") or ""),
+                    )
+            except (ValueError, TypeError, AttributeError):
+                pass
+        match = re.search(r"Logged in to (\S+) account (\S+)", text) or re.search(
+            r"Logged in to (\S+) as (\S+)", text
+        )
+        if match and result.ok:
+            return AuthInfo(logged_in=True, user=match.group(2), host=match.group(1))
+        if is_scope_error(text):
+            return AuthInfo(error=SCOPE_HELP)
+        return AuthInfo(
+            error=summarize_error(text) or "Not signed in to GitHub. Run: gh auth login"
+        )
+
+    async def list_repos(self) -> list[Repo]:
+        result = await self._run(
+            "repo",
+            "list",
+            "--limit",
+            "100",
+            "--json",
+            "nameWithOwner,defaultBranchRef,isPrivate",
+            timeout=30,
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+        data = self._parse_json(result)
+        if not isinstance(data, list):
+            raise GHCommandError(result, "Unexpected repository list from gh")
+        repos: list[Repo] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("nameWithOwner") or "").strip()
+            if not name:
+                continue
+            ref = item.get("defaultBranchRef")
+            branch = str(ref.get("name") or "") if isinstance(ref, dict) else str(ref or "")
+            repos.append(Repo(name, branch, bool(item.get("isPrivate"))))
+        repos.sort(key=lambda repo: repo.name.lower())
+        return repos
+
+    async def list_codespaces(self) -> list[Codespace]:
+        result = await self._run(
+            "codespace",
+            "list",
+            "--limit",
+            "100",
+            "--json",
+            "name,displayName,repository,state,machineName,lastUsedAt,createdAt",
+            timeout=30,
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+        data = self._parse_json(result)
+        if not isinstance(data, list):
+            raise GHCommandError(result, "Unexpected codespace list from gh")
+        codespaces: list[Codespace] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            codespaces.append(
+                Codespace(
+                    name=name,
+                    repository=str(item.get("repository") or ""),
+                    state=str(item.get("state") or "Unknown"),
+                    machine_name=str(item.get("machineName") or ""),
+                    display_name=str(item.get("displayName") or ""),
+                    last_used_at=str(item.get("lastUsedAt") or ""),
+                    created_at=str(item.get("createdAt") or ""),
+                )
+            )
+        # Available codespaces first, then most recently used.
+        codespaces.sort(key=lambda cs: cs.last_used_at or "", reverse=True)
+        codespaces.sort(key=lambda cs: 0 if cs.state == "Available" else 1)
+        return codespaces
+
+    async def get_machines(self, repo: str, region: str) -> list[Machine]:
+        if not valid_repo(repo):
+            raise ValueError(f"Invalid repository name: {repo!r}")
+        result = await self._run(
+            "api",
+            f"repos/{repo}/codespaces/machines?location={region}",
+            timeout=30,
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+        payload = self._parse_json(result)
+        raw_list = payload.get("machines", payload) if isinstance(payload, dict) else payload
+        if not isinstance(raw_list, list):
+            raise GHCommandError(result, "Unexpected machine list from gh api")
+        machines = [m for m in (machine_from_api(item) for item in raw_list if isinstance(item, dict)) if m]
+        machines.sort(key=lambda m: (m.cpus or 10**6, m.name))
+        return machines
+
+    async def create_codespace(
+        self,
+        repo: str,
+        branch: str,
+        region: str,
+        machine: str,
+        display_name: str = "",
+    ) -> str:
+        args = [
+            "codespace",
+            "create",
+            "--repo",
+            repo,
+            "--location",
+            region,
+            "--machine",
+            machine,
+            "--default-permissions",
+        ]
+        if branch.strip():
+            args.extend(["--branch", branch.strip()])
+        if display_name.strip():
+            args.extend(["--display-name", display_name.strip()])
+        result = await self._run(*args, timeout=600)
+        if not result.ok:
+            raise GHCommandError(result)
+        lines = [strip_ansi(line).strip() for line in result.stdout.splitlines() if line.strip()]
+        name = lines[-1] if lines else ""
+        if not name or any(ch.isspace() for ch in name):
+            raise GHCommandError(
+                result, "gh codespace create succeeded but did not print a codespace name"
+            )
+        return name
+
+    async def get_codespace_state(self, name: str) -> str:
+        result = await self._run("codespace", "view", "-c", name, "--json", "state", timeout=30)
+        if not result.ok:
+            raise GHCommandError(result)
+        data = self._parse_json(result)
+        state = str(data.get("state") or "").strip() if isinstance(data, dict) else ""
+        if not state:
+            raise GHCommandError(result, f"Could not read state for codespace {name}")
+        return state
+
+    async def start_codespace(self, name: str) -> None:
+        result = await self._run("api", "-X", "POST", f"user/codespaces/{name}/start", timeout=60)
+        if result.ok:
+            return
+        text = result.combined.lower()
+        if "409" in text or "already running" in text or "conflict" in text:
+            return
+        raise GHCommandError(result)
+
+    async def wait_until_available(
+        self,
+        name: str,
+        *,
+        timeout: float = 900.0,
+        interval: float = 3.0,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        start = self._clock()
+        last_state: Optional[str] = None
+        while True:
+            state = await self.get_codespace_state(name)
+            if state != last_state:
+                if on_progress is not None:
+                    on_progress(state)
+                last_state = state
+            if state == "Available":
+                return state
+            if state in FAILED_STATES:
+                raise SetupError(f"Codespace {name} entered terminal state: {state}")
+            elapsed = self._clock() - start
+            if elapsed >= timeout:
+                raise SetupError(
+                    f"Timed out after {timeout:g}s waiting for {name} (last state: {state})"
+                )
+            await self._sleep(min(interval, max(0.0, timeout - elapsed)))  # type: ignore[misc]
+
+    async def ensure_available(
+        self,
+        name: str,
+        *,
+        timeout: float = 900.0,
+        interval: float = 3.0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_event: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        start = self._clock()
+        state = await self.get_codespace_state(name)
+        if on_event is not None:
+            on_event(f"Current state: {state}")
+        if state == "Available":
+            if on_progress is not None:
+                on_progress(state)
+            return state
+        if state in FAILED_STATES:
+            raise SetupError(f"Codespace {name} entered terminal state: {state}")
+        if state == SHUTTING_DOWN_STATE:
+            if on_event is not None:
+                on_event("Waiting for the codespace to finish shutting down...")
+            last_state = state
+            while state == SHUTTING_DOWN_STATE:
+                elapsed = self._clock() - start
+                if elapsed >= timeout:
+                    raise SetupError(
+                        f"Timed out after {timeout:g}s waiting for {name} to shut down"
+                    )
+                await self._sleep(min(interval, max(0.0, timeout - elapsed)))  # type: ignore[misc]
+                state = await self.get_codespace_state(name)
+                if state != last_state:
+                    if on_event is not None:
+                        on_event(f"Current state: {state}")
+                    last_state = state
+            if state == "Available":
+                if on_progress is not None:
+                    on_progress(state)
+                return state
+            if state in FAILED_STATES:
+                raise SetupError(f"Codespace {name} entered terminal state: {state}")
+        if state in START_STATES:
+            if on_event is not None:
+                on_event("Starting stopped codespace...")
+            await self.start_codespace(name)
+        remaining = max(0.0, timeout - (self._clock() - start))
+        return await self.wait_until_available(
+            name, timeout=remaining, interval=interval, on_progress=on_progress
+        )
+
+    async def setup_codespace(
+        self,
+        name: str,
+        *,
+        on_output: Optional[Callable[[str], None]] = None,
+        timeout: float = 600.0,
+    ) -> CommandResult:
+        return await self._run(
+            "codespace",
+            "ssh",
+            "-c",
+            name,
+            "--",
+            build_remote_setup_command(),
+            timeout=timeout,
+            on_output=on_output,
+        )
+
+    async def delete_codespace(self, name: str) -> None:
+        result = await self._run("codespace", "delete", "-c", name, "--force", timeout=120)
+        if not result.ok:
+            raise GHCommandError(result)
+
+    async def stop_codespace(self, name: str) -> None:
+        result = await self._run("codespace", "stop", "-c", name, timeout=120)
+        if not result.ok:
+            raise GHCommandError(result)
+
+    async def get_codespace_details(self, name: str) -> CodespaceDetails:
+        result = await self._run(
+            "codespace",
+            "view",
+            "-c",
+            name,
+            "--json",
+            "name,displayName,repository,location,machineName,gitStatus,state",
+            timeout=30,
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+        data = self._parse_json(result)
+        if not isinstance(data, dict):
+            raise GHCommandError(result, "Unexpected codespace details from gh")
+        repository = data.get("repository")
+        if isinstance(repository, dict):
+            repository = repository.get("nameWithOwner") or repository.get("name") or ""
+        git_status = data.get("gitStatus")
+        branch = ""
+        if isinstance(git_status, dict):
+            branch = str(git_status.get("ref") or "")
+            for prefix in ("refs/heads/", "refs/remotes/origin/", "refs/remotes/"):
+                if branch.startswith(prefix):
+                    branch = branch[len(prefix) :]
+                    break
+        return CodespaceDetails(
+            name=str(data.get("name") or name),
+            repository=str(repository or ""),
+            location=str(data.get("location") or ""),
+            machine_name=str(data.get("machineName") or ""),
+            branch=branch,
+            display_name=str(data.get("displayName") or ""),
+            state=str(data.get("state") or ""),
+        )
+
+    async def preserve_codespace(
+        self,
+        name: str,
+        *,
+        on_output: Optional[Callable[[str], None]] = None,
+        timeout: float = 900.0,
+    ) -> PreservedHistory:
+        """Commit/push all old-Codespace changes to main and export chat/sessions."""
+        payload_marker: Optional[str] = None
+        begin_markers = {HISTORY_BEGIN_MARKER, SESSIONS_BEGIN_MARKER}
+        end_markers = {HISTORY_END_MARKER, SESSIONS_END_MARKER}
+
+        def forward_output(line: str) -> None:
+            nonlocal payload_marker
+            stripped = line.strip()
+            if stripped in begin_markers:
+                payload_marker = stripped
+                return
+            if stripped in end_markers:
+                payload_marker = None
+                return
+            if payload_marker is None and on_output is not None:
+                on_output(line)
+
+        result = await self._run(
+            "codespace",
+            "ssh",
+            "-c",
+            name,
+            "--",
+            build_remote_preserve_command(),
+            timeout=timeout,
+            on_output=forward_output if on_output is not None else None,
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+        try:
+            history_text = extract_history_payload(result.stdout)
+        except ValueError as exc:
+            raise GHCommandError(
+                result, f"Codespace {name} did not return exported OpenCode chat history: {exc}"
+            ) from exc
+        if SESSIONS_BEGIN_MARKER in result.stdout or SESSIONS_END_MARKER in result.stdout:
+            try:
+                sessions_json = extract_sessions_payload(result.stdout)
+            except ValueError as exc:
+                raise GHCommandError(
+                    result, f"Codespace {name} did not return exported OpenCode sessions: {exc}"
+                ) from exc
+        else:
+            sessions_json = EMPTY_SESSIONS_BUNDLE
+
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "codespace"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        try:
+            export_dir = self.state_dir / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            path = export_dir / f"{safe_name}-{stamp}-opencode-history.txt"
+            path.write_text(history_text, encoding="utf-8")
+            sessions_path = export_dir / f"{safe_name}-{stamp}-opencode-sessions.json"
+            sessions_text = sessions_json if sessions_json.endswith("\n") else sessions_json + "\n"
+            sessions_path.write_text(sessions_text, encoding="utf-8")
+        except OSError as exc:
+            raise SetupError(f"Could not save exported OpenCode data locally: {exc}") from exc
+        return PreservedHistory(
+            source_codespace=name,
+            text=history_text,
+            local_path=str(path),
+            sessions_json=sessions_json,
+            sessions_path=str(sessions_path),
+        )
+
+    async def upload_history(
+        self,
+        name: str,
+        history: str,
+        *,
+        remote_filename: str = HISTORY_FILENAME,
+        timeout: float = 180.0,
+    ) -> None:
+        if not remote_filename or "/" in remote_filename or remote_filename.startswith("."):
+            raise ValueError(f"Invalid remote history filename: {remote_filename!r}")
+        command = (
+            f'cat > "$HOME/{remote_filename}" && chmod 600 "$HOME/{remote_filename}"'
+        )
+        result = await self._run(
+            "codespace",
+            "ssh",
+            "-c",
+            name,
+            "--",
+            command,
+            timeout=timeout,
+            input_data=history.encode("utf-8"),
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+
+    async def upload_sessions(
+        self,
+        name: str,
+        sessions_json: str,
+        *,
+        remote_filename: str = SESSIONS_FILENAME,
+        timeout: float = 180.0,
+    ) -> None:
+        if not remote_filename or "/" in remote_filename or remote_filename.startswith("."):
+            raise ValueError(f"Invalid remote sessions filename: {remote_filename!r}")
+        command = (
+            f'cat > "$HOME/{remote_filename}" && chmod 600 "$HOME/{remote_filename}"'
+        )
+        result = await self._run(
+            "codespace",
+            "ssh",
+            "-c",
+            name,
+            "--",
+            command,
+            timeout=timeout,
+            input_data=sessions_json.encode("utf-8"),
+        )
+        if not result.ok:
+            raise GHCommandError(result)
+
+    async def import_sessions(
+        self,
+        name: str,
+        *,
+        on_output: Optional[Callable[[str], None]] = None,
+        timeout: float = 300.0,
+    ) -> CommandResult:
+        return await self._run(
+            "codespace",
+            "ssh",
+            "-c",
+            name,
+            "--",
+            build_remote_import_sessions_command(),
+            timeout=timeout,
+            on_output=on_output,
+        )
+
+
+# === UI ===
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.widgets import (
+    Button,
+    Footer,
+    Input,
+    Label,
+    OptionList,
+    RichLog,
+    Select,
+    SelectionList,
+    Static,
+)
+from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
+
+REGION_OPTIONS: list[tuple[str, str]] = [(label, value) for value, label in REGIONS]
+
+CSS = """
+Screen {
+    align: center top;
+    background: $surface;
+    color: $text;
+}
+.screen-body {
+    width: 100%;
+    max-width: 110;
+    height: 1fr;
+    padding: 0 2;
+}
+.title {
+    height: 1;
+    text-style: bold;
+    color: $text;
+}
+.subtitle {
+    height: auto;
+    color: $text-muted;
+}
+.panel {
+    height: auto;
+    padding: 1 2;
+    background: $panel;
+}
+.info-line {
+    height: 1;
+}
+.warning {
+    height: auto;
+    color: $warning;
+    text-style: bold;
+}
+.error-text {
+    height: auto;
+    color: $error;
+    text-style: bold;
+}
+.success-text {
+    height: auto;
+    color: $success;
+}
+.muted {
+    height: auto;
+    color: $text-muted;
+}
+.tip {
+    height: auto;
+    margin-top: 1;
+    color: $text-muted;
+}
+.hidden {
+    display: none;
+}
+.button-row {
+    height: auto;
+    margin-top: 1;
+}
+.button-row Button {
+    width: 1fr;
+    min-width: 0;
+    margin-right: 1;
+}
+.form-grid {
+    grid-size: 2 3;
+    grid-columns: 1fr 1fr;
+    grid-rows: auto auto auto;
+    grid-gutter: 0 2;
+    height: auto;
+}
+.field {
+    height: auto;
+}
+.field-label {
+    height: 1;
+    color: $text-muted;
+}
+.field-input {
+    width: 1fr;
+    padding: 0 1;
+    background: $boost;
+}
+.field-select {
+    width: 1fr;
+    background: $boost;
+}
+.model-preview {
+    height: 1;
+    padding: 0 1;
+    background: $boost;
+    color: $success;
+}
+.status-text {
+    height: auto;
+    margin-top: 1;
+    color: $text;
+}
+.progress-title {
+    height: 1;
+    text-style: bold;
+    color: $text;
+}
+#create-progress-wrap, #connect-progress-wrap, #delete-progress-wrap, #stop-progress-wrap {
+    height: 1fr;
+}
+.log {
+    height: 1fr;
+    padding: 0 1;
+    background: $boost;
+    border: round $surface-lighten-2;
+}
+.list-panel {
+    height: 1fr;
+}
+.cs-list {
+    height: 1fr;
+    padding: 0 1;
+    background: $boost;
+    border: round $surface-lighten-2;
+}
+.cs-list:focus {
+    border: round $accent;
+}
+ConfirmDeleteScreen, ConfirmReplaceScreen, ConfirmStopScreen {
+    align: center middle;
+    background: $background 60%;
+}
+#confirm-dialog, #replace-dialog, #stop-dialog {
+    width: 74;
+    max-width: 92%;
+    height: auto;
+    max-height: 82%;
+    padding: 1 2;
+    background: $surface;
+    border: thick $error;
+}
+#confirm-title, #replace-title {
+    height: 1;
+    text-style: bold;
+    color: $error;
+}
+#stop-title {
+    height: 1;
+    text-style: bold;
+    color: $warning;
+}
+#confirm-warning, #replace-warning, #stop-warning {
+    height: auto;
+    color: $warning;
+}
+#confirm-body, #replace-body, #stop-body {
+    height: auto;
+    max-height: 12;
+    margin-top: 1;
+}
+"""
+
+
+def set_select_options(
+    select: Select, options: list[tuple[str, str]], preferred: Optional[str] = None
+) -> None:
+    """Replace a Select's options and keep (or choose) a valid value."""
+    values = [value for _, value in options]
+    if preferred is None and isinstance(select.value, str):
+        preferred = select.value
+    select.set_options(options)
+    if preferred in values:
+        select.value = preferred
+    elif values:
+        select.value = values[0]
+
+
+def set_static(widget: Static, text: str, kind: str | None = None) -> None:
+    """Update a Static and optionally set its styling class."""
+    if kind is not None:
+        for cls in (*set(kind.split()), "error-text", "success-text", "warning", "muted", "status-text"):
+            widget.remove_class(cls)
+        for cls in kind.split():
+            widget.add_class(cls)
+    widget.update(text)
+
+
+def codespace_state_style(state: str) -> str:
+    if state == "Available":
+        return "bold green"
+    if state in ("Starting", "Rebuilding"):
+        return "bold cyan"
+    if state in ("Shutdown", "ShuttingDown"):
+        return "bold yellow"
+    if state in ("Failed", "Error", "Deleting"):
+        return "bold red"
+    return "bold"
+
+
+def codespace_option_text(cs: Codespace) -> Text:
+    """Two-line entry used in the Connect option list."""
+    text = Text()
+    text.append(cs.name, style="bold")
+    text.append("  ")
+    text.append(cs.state, style=codespace_state_style(cs.state))
+    if cs.display_name:
+        text.append(f"  ({cs.display_name})", style="dim")
+    detail = Text()
+    detail.append("  ")
+    detail.append(cs.repository or "unknown repository")
+    detail.append("  ·  ")
+    detail.append(cs.machine_short)
+    detail.append("  ·  last used ")
+    detail.append(format_last_used(cs.last_used_at))
+    detail.stylize("dim")
+    text.append("\n")
+    text.append_text(detail)
+    return text
+
+
+def codespace_selection_text(cs: Codespace) -> Text:
+    """Single-line entry used in the multi-select delete list."""
+    text = Text()
+    text.append(cs.name, style="bold")
+    text.append("  ")
+    text.append(cs.state, style=codespace_state_style(cs.state))
+    text.append("  ")
+    text.append(cs.repository, style="dim")
+    return text
+
+
+class HomeScreen(Screen[None]):
+    BINDINGS = [
+        Binding("n", "new_codespace", "New"),
+        Binding("c", "connect", "Connect"),
+        Binding("d", "delete", "Delete"),
+        Binding("s", "stop_codespaces", "Stop"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("q", "quit_app", "Quit"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._auth = AuthInfo()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="screen-body"):
+            yield Static("GitHub Codespaces", classes="title")
+            yield Static(
+                "Create a Codespace, install OpenCode over SSH, and manage old Codespaces.",
+                classes="subtitle",
+            )
+            with Vertical(classes="panel"):
+                yield Static("Loading account and codespaces…", id="home-account", classes="info-line")
+                yield Static("", id="home-scope", classes="info-line")
+                yield Static("", id="home-usage", classes="info-line")
+                yield Static("", id="home-warning", classes="warning hidden", markup=False)
+                with Horizontal(id="home-auth-row", classes="button-row hidden"):
+                    yield Button("Fix GitHub auth", id="btn-fix-auth", variant="warning", disabled=True)
+                with Horizontal(classes="button-row"):
+                    yield Button("+ New codespace", id="btn-new", variant="primary")
+                    yield Button("Connect & set up", id="btn-connect", variant="success")
+                with Horizontal(classes="button-row"):
+                    yield Button("Delete codespaces", id="btn-delete", variant="error")
+                    yield Button("Stop running", id="btn-stop", variant="warning")
+                with Horizontal(classes="button-row"):
+                    yield Button("Refresh", id="btn-refresh")
+                    yield Button("Quit", id="btn-quit")
+            yield Static(
+                "Tip: --menu jumps straight to the region & cores picker.",
+                classes="tip",
+            )
+        yield Footer()
+
+    def on_screen_resume(self) -> None:
+        self.refresh_status()
+
+    @work(exclusive=True, group="home-refresh", exit_on_error=False)
+    async def refresh_status(self) -> None:
+        service = self.app.service
+        auth_result, cs_result, repos_result = await asyncio.gather(
+            service.check_auth(),
+            service.list_codespaces(),
+            service.list_repos(),
+            return_exceptions=True,
+        )
+        if not self.is_mounted:
+            return
+
+        auth = auth_result if isinstance(auth_result, AuthInfo) else AuthInfo(error=friendly_error(auth_result))
+        self._auth = auth
+        codespaces = cs_result if isinstance(cs_result, list) else []
+        cs_error = cs_result if isinstance(cs_result, BaseException) else None
+        repos_error = repos_result if isinstance(repos_result, BaseException) else None
+
+        account = self.query_one("#home-account", Static)
+        scope = self.query_one("#home-scope", Static)
+        usage = self.query_one("#home-usage", Static)
+        warning = self.query_one("#home-warning", Static)
+        auth_row = self.query_one("#home-auth-row", Horizontal)
+        fix_button = self.query_one("#btn-fix-auth", Button)
+
+        if auth.logged_in:
+            set_static(account, f"Account: {auth.user} on {auth.host} (signed in)", "info-line")
+        else:
+            set_static(account, "Account: not signed in", "info-line error-text")
+
+        scope_missing = cs_error is not None and is_scope_error(str(cs_error))
+        if not auth.logged_in:
+            set_static(scope, "Token scope: unavailable", "info-line muted")
+        elif scope_missing:
+            set_static(scope, "Token scope: codespace MISSING", "info-line error-text")
+        elif cs_error is not None:
+            set_static(scope, "Token scope: check failed", "info-line error-text")
+        else:
+            set_static(scope, "Token scope: codespace OK", "info-line muted")
+
+        if cs_error is None:
+            running = sum(1 for cs in codespaces if cs.state == "Available")
+            set_static(
+                usage,
+                f"Codespaces: {len(codespaces)} total · {running} available",
+                "info-line",
+            )
+        else:
+            set_static(usage, "Codespaces: unavailable", "info-line muted")
+
+        messages: list[str] = []
+        fix_args: list[str] | None = None
+        fix_label = "Fix GitHub auth"
+        if not auth.logged_in:
+            messages.append(auth.error or "Not signed in to GitHub. Run: gh auth login")
+            if "not found" not in (auth.error or "").lower():
+                fix_args = ["gh", "auth", "login", "--scopes", "codespace"]
+                fix_label = "Sign in to GitHub"
+        elif scope_missing:
+            messages.append(SCOPE_HELP)
+            fix_args = ["gh", "auth", "refresh", "-h", auth.host or "github.com", "-s", "codespace"]
+            fix_label = "Add codespace scope"
+        elif cs_error is not None:
+            messages.append(f"Could not list codespaces: {friendly_error(cs_error)}")
+        if repos_error is not None:
+            messages.append(f"Could not list repositories: {friendly_error(repos_error)}")
+
+        if messages:
+            for cls in ("warning", "error-text", "muted"):
+                warning.remove_class(cls)
+            warning.add_class("error-text" if not auth.logged_in or scope_missing else "warning")
+            warning.update("\n".join(messages))
+            warning.remove_class("hidden")
+        else:
+            warning.add_class("hidden")
+            warning.update("")
+
+        was_focused = self.focused is fix_button
+        if fix_args is not None:
+            fix_button.label = fix_label
+            fix_button.disabled = False
+            auth_row.remove_class("hidden")
+        else:
+            fix_button.disabled = True
+            auth_row.add_class("hidden")
+            if was_focused:
+                self.query_one("#btn-new", Button).focus()
+
+    @work(exclusive=True, group="home-auth", exit_on_error=False)
+    async def fix_auth(self) -> None:
+        auth = self._auth
+        if not auth.logged_in:
+            args = ["gh", "auth", "login", "--scopes", "codespace"]
+        else:
+            args = ["gh", "auth", "refresh", "-h", auth.host or "github.com", "-s", "codespace"]
+        self.app.run_interactive(args)
+        self.refresh_status()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "btn-new":
+            self.action_new_codespace()
+        elif button_id == "btn-connect":
+            self.action_connect()
+        elif button_id == "btn-delete":
+            self.action_delete()
+        elif button_id == "btn-stop":
+            self.action_stop_codespaces()
+        elif button_id == "btn-refresh":
+            self.action_refresh()
+        elif button_id == "btn-quit":
+            self.action_quit_app()
+        elif button_id == "btn-fix-auth":
+            self.fix_auth()
+
+    def action_new_codespace(self) -> None:
+        self.app.push_screen(CreateScreen())
+
+    def action_connect(self) -> None:
+        self.app.push_screen(ConnectScreen())
+
+    def action_delete(self) -> None:
+        self.app.push_screen(DeleteScreen())
+
+    def action_stop_codespaces(self) -> None:
+        self.app.push_screen(StopScreen())
+
+    def action_refresh(self) -> None:
+        self.refresh_status()
+
+    def action_quit_app(self) -> None:
+        self.app.exit()
+
+
+class CreateScreen(Screen[None]):
+    BINDINGS = [Binding("escape", "back", "Back")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._repos: list[Repo] = []
+        self._busy = False
+        self._pending: tuple[str, str, str, str, str] = ("", "", "", "", "")
+        self._machine_names: list[str] = [m.name for m in fallback_machines()]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="screen-body"):
+            yield Static("New codespace", classes="title")
+            yield Static(
+                "Pick a repository, region and machine. OpenCode installs over SSH, then the shell opens.",
+                classes="subtitle",
+            )
+            with Vertical(id="create-form-wrap", classes="panel"):
+                with Grid(classes="form-grid"):
+                    with Vertical(classes="field"):
+                        yield Static("Repository", classes="field-label")
+                        yield Select(
+                            [("Loading repositories…", LOADING_REPO)],
+                            allow_blank=False,
+                            compact=True,
+                            disabled=True,
+                            id="repo-select",
+                            classes="field-select",
+                        )
+                        yield Input(
+                            placeholder="owner/repo",
+                            compact=True,
+                            id="repo-custom",
+                            classes="field-input hidden",
+                        )
+                    with Vertical(classes="field"):
+                        yield Static("Branch", classes="field-label")
+                        yield Input(
+                            placeholder="default branch",
+                            compact=True,
+                            id="branch",
+                            classes="field-input",
+                        )
+                    with Vertical(classes="field"):
+                        yield Static("Region", classes="field-label")
+                        yield Select(
+                            REGION_OPTIONS,
+                            value=DEFAULT_REGION,
+                            allow_blank=False,
+                            compact=True,
+                            id="region",
+                            classes="field-select",
+                        )
+                    with Vertical(classes="field"):
+                        yield Static("Machine (cores)", classes="field-label")
+                        yield Select(
+                            [(m.label, m.name) for m in fallback_machines()],
+                            allow_blank=False,
+                            compact=True,
+                            id="machine",
+                            classes="field-select",
+                        )
+                        yield Static(
+                            "Machine availability is checked for the selected repository and region.",
+                            id="machine-note",
+                            classes="muted",
+                        )
+                    with Vertical(classes="field"):
+                        yield Static("Display name (optional)", classes="field-label")
+                        yield Input(
+                            placeholder="e.g. opencode-box (48 chars max)",
+                            max_length=48,
+                            compact=True,
+                            id="display-name",
+                            classes="field-input",
+                        )
+                    with Vertical(classes="field"):
+                        yield Static("OpenCode default model", classes="field-label")
+                        yield Static(MODEL, id="model-preview", classes="model-preview")
+                yield Static("", id="form-status", classes="status-text")
+                with Horizontal(classes="button-row"):
+                    yield Button("Create & connect", id="btn-create-go", variant="primary")
+                    yield Button("Refresh machines", id="btn-create-refresh")
+                    yield Button("Back", id="btn-create-back")
+            with Vertical(id="create-progress-wrap", classes="panel hidden"):
+                yield Static("Creating codespace", id="create-progress-title", classes="progress-title")
+                yield Static("", id="create-progress-status", classes="status-text")
+                yield RichLog(id="create-log", max_lines=400, wrap=True, markup=False, classes="log")
+                with Horizontal(classes="button-row"):
+                    yield Button("Cancel / Back", id="btn-create-cancel")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.load_repos()
+
+    def _repo_for(self, name: str) -> Optional[Repo]:
+        return next((repo for repo in self._repos if repo.name == name), None)
+
+    def current_repo(self) -> str:
+        value = self.query_one("#repo-select", Select).value
+        if value == CUSTOM_REPO:
+            return self.query_one("#repo-custom", Input).value.strip()
+        if isinstance(value, str) and value != LOADING_REPO:
+            return value
+        return ""
+
+    def current_region(self) -> str:
+        value = self.query_one("#region", Select).value
+        return value if isinstance(value, str) else ""
+
+    def current_machine(self) -> str:
+        value = self.query_one("#machine", Select).value
+        return value if isinstance(value, str) else ""
+
+    def _show_custom_repo(self, show: bool) -> None:
+        custom = self.query_one("#repo-custom", Input)
+        custom.set_class(not show, "hidden")
+        if show:
+            custom.focus()
+
+    def _set_form_status(self, text: str, kind: str = "error-text") -> None:
+        set_static(self.query_one("#form-status", Static), text, kind)
+        self.query_one("#form-status", Static).add_class("status-text")
+
+    @work(exclusive=True, group="load-repos", exit_on_error=False)
+    async def load_repos(self) -> None:
+        repo_select = self.query_one("#repo-select", Select)
+        error_message = ""
+        try:
+            repos = await self.app.service.list_repos()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            repos = []
+            error_message = friendly_error(exc)
+        if not self.is_mounted:
+            return
+        self._repos = repos
+        if repos:
+            options = [
+                (f"{repo.name}{'  (private)' if repo.is_private else ''}", repo.name) for repo in repos
+            ]
+            options.append(("Other repository…", CUSTOM_REPO))
+            set_select_options(repo_select, options, preferred=repos[0].name)
+            repo_select.disabled = False
+            self._show_custom_repo(False)
+            branch = self.query_one("#branch", Input)
+            repo = self._repo_for(repos[0].name)
+            if repo is not None and not branch.value:
+                branch.value = repo.default_branch
+        else:
+            set_select_options(repo_select, [("Other repository…", CUSTOM_REPO)], preferred=CUSTOM_REPO)
+            repo_select.disabled = False
+            self._show_custom_repo(True)
+            message = "No repositories found"
+            if error_message:
+                message = f"Could not list repositories: {error_message}"
+            self._set_form_status(f"{message} — type a repository as owner/repo.", "muted")
+
+    @on(Select.Changed, "#repo-select")
+    def _repo_changed(self, event: Select.Changed) -> None:
+        if not self.is_mounted:
+            return
+        value = event.value
+        if value == CUSTOM_REPO or value == LOADING_REPO:
+            self._show_custom_repo(True)
+        else:
+            self._show_custom_repo(False)
+            if isinstance(value, str):
+                repo = self._repo_for(value)
+                if repo is not None:
+                    self.query_one("#branch", Input).value = repo.default_branch
+        self.refresh_machines()
+
+    @on(Select.Changed, "#region")
+    def _region_changed(self, event: Select.Changed) -> None:
+        if self.is_mounted:
+            self.refresh_machines()
+
+    @work(exclusive=True, group="machines", exit_on_error=False)
+    async def refresh_machines(self) -> None:
+        machine_select = self.query_one("#machine", Select)
+        note = self.query_one("#machine-note", Static)
+        repo = self.current_repo()
+        region = self.current_region()
+        if not valid_repo(repo):
+            fallback = fallback_machines()
+            fallback_names = [m.name for m in fallback]
+            if self._machine_names != fallback_names:
+                set_select_options(
+                    machine_select,
+                    [(m.label, m.name) for m in fallback],
+                    preferred=machine_select.value if isinstance(machine_select.value, str) else None,
+                )
+                self._machine_names = fallback_names
+            machine_select.disabled = False
+            set_static(
+                note,
+                "Using the fallback machine list. Enter a valid owner/repo, then Refresh machines.",
+                "muted",
+            )
+            return
+        machine_select.disabled = True
+        set_static(note, f"Checking machines for {repo} in {region}…", "muted")
+        try:
+            machines = await self.app.service.get_machines(repo, region)
+            if not machines:
+                raise SetupError("no machines were returned")
+            source = f"{len(machines)} machine type(s) available for {repo} in {region}."
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            machines = fallback_machines()
+            source = f"Using fallback machine list: {friendly_error(exc)}"
+        if not self.is_mounted:
+            return
+        preferred = machine_select.value if isinstance(machine_select.value, str) else None
+        set_select_options(machine_select, [(m.label, m.name) for m in machines], preferred=preferred)
+        self._machine_names = [m.name for m in machines]
+        machine_select.disabled = False
+        set_static(note, source, "muted")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "btn-create-go":
+            self.start_create()
+        elif button_id == "btn-create-refresh":
+            if not self._busy:
+                self.refresh_machines()
+        elif button_id in ("btn-create-back", "btn-create-cancel"):
+            self.action_back()
+
+    def start_create(self) -> None:
+        if self._busy:
+            return
+        repo = self.current_repo()
+        branch = self.query_one("#branch", Input).value.strip()
+        region = self.current_region()
+        machine_select = self.query_one("#machine", Select)
+        machine = self.current_machine()
+        display_name = self.query_one("#display-name", Input).value.strip()
+        if machine_select.disabled:
+            self._set_form_status("Checking available machines… try again in a moment.")
+            return
+        if not valid_repo(repo):
+            self._set_form_status("Enter a repository as owner/repo.")
+            return
+        if not region:
+            self._set_form_status("Choose a region.")
+            return
+        if not machine:
+            self._set_form_status("Choose a machine type.")
+            return
+        if len(display_name) > 48:
+            self._set_form_status("Display name must be 48 characters or fewer.")
+            return
+        self._pending = (repo, branch, region, machine, display_name)
+        self._busy = True
+        self.query_one("#create-form-wrap", Vertical).add_class("hidden")
+        self.query_one("#create-progress-wrap", Vertical).remove_class("hidden")
+        self.query_one("#create-log", RichLog).clear()
+        self.query_one("#create-progress-title", Static).update("Creating codespace")
+        cancel = self.query_one("#btn-create-cancel", Button)
+        cancel.label = "Cancel / Back"
+        cancel.disabled = False
+        set_static(self.query_one("#create-progress-status", Static), "Starting…", "status-text")
+        self.run_create()
+
+    def action_back(self) -> None:
+        if self._busy:
+            self.workers.cancel_group(self, "action")
+            self._busy = False
+        self.dismiss(None)
+
+    def _set_progress_title(self, text: str) -> None:
+        if self.is_mounted:
+            self.query_one("#create-progress-title", Static).update(text)
+
+    def _set_progress_status(self, text: str, kind: str = "status-text") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#create-progress-status", Static), text, kind)
+
+    def _log(self, line: str) -> None:
+        if self.is_mounted:
+            self.query_one("#create-log", RichLog).write(strip_ansi(line))
+
+    @work(exclusive=True, group="action", exit_on_error=False)
+    async def run_create(self) -> None:
+        repo, branch, region, machine, display_name = self._pending
+        service = self.app.service
+        try:
+            self._log(f"Repository: {repo}")
+            self._log(f"Branch: {branch or 'default branch'}")
+            self._log(f"Region: {region} · Machine: {machine}")
+            if display_name:
+                self._log(f"Display name: {display_name}")
+            self._log("Creating codespace via gh…")
+            self._set_progress_status("Creating codespace via gh…")
+            name = await service.create_codespace(repo, branch, region, machine, display_name)
+            self._log(f"Created codespace: {name}")
+            self._set_progress_title(f"Waiting for {name}")
+            self._set_progress_status(f"Waiting for {name} to become available…")
+
+            def on_wait_state(state: str) -> None:
+                self._set_progress_status(f"Waiting for {name} to become available… (state: {state})")
+
+            await service.wait_until_available(
+                name,
+                timeout=self.app.poll_timeout,
+                interval=self.app.poll_interval,
+                on_progress=on_wait_state,
+            )
+            self._log(f"{name} is available.")
+            self._set_progress_title(f"Setting up OpenCode on {name}")
+            self._set_progress_status("Running setup over SSH (install OpenCode, refresh PATH, set model)…")
+            self._log("Running remote setup via gh codespace ssh…")
+            result = await service.setup_codespace(name, on_output=self._log)
+            if result.returncode != 0:
+                raise SetupError(friendly_error(GHCommandError(result)))
+            self._log(f"OpenCode installed, PATH refreshed, default model set to {MODEL}.")
+            self._set_progress_status("Setup complete. Opening interactive SSH shell…", "success-text")
+            self._busy = False
+            rc = self.app.run_interactive(["gh", "codespace", "ssh", "-c", name])
+            self._log(f"SSH session ended (exit code {rc}).")
+            self.dismiss(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._busy = False
+            message = friendly_error(exc)
+            self._set_progress_title("Setup failed")
+            self._set_progress_status(message, "error-text")
+            self._log(f"ERROR: {message}")
+            self.query_one("#btn-create-cancel", Button).label = "Back to menu"
+
+
+class ConnectScreen(Screen[None]):
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("n", "new_codespace", "New"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._codespaces: list[Codespace] = []
+        self._busy = False
+        self._pending_name = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="screen-body"):
+            yield Static("Connect & set up", classes="title")
+            yield Static(
+                "Start the Codespace if needed, install or refresh OpenCode over SSH, then open a shell.",
+                classes="subtitle",
+            )
+            with Vertical(id="connect-idle-wrap", classes="panel list-panel"):
+                yield Static("Loading codespaces…", id="connect-note", classes="muted")
+                yield OptionList(id="connect-list", classes="cs-list", markup=False, disabled=True)
+                with Horizontal(classes="button-row"):
+                    yield Button("Set up & connect", id="btn-connect-go", variant="primary", disabled=True)
+                    yield Button("Refresh", id="btn-connect-refresh")
+                    yield Button("Back", id="btn-connect-back")
+            with Vertical(id="connect-progress-wrap", classes="panel hidden"):
+                yield Static("Setting up", id="connect-progress-title", classes="progress-title")
+                yield Static("", id="connect-progress-status", classes="status-text")
+                yield RichLog(id="connect-log", max_lines=400, wrap=True, markup=False, classes="log")
+                with Horizontal(classes="button-row"):
+                    yield Button("Cancel / Back", id="btn-connect-cancel")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.load_codespaces()
+
+    @work(exclusive=True, group="load", exit_on_error=False)
+    async def load_codespaces(self) -> None:
+        note = self.query_one("#connect-note", Static)
+        option_list = self.query_one("#connect-list", OptionList)
+        connect_button = self.query_one("#btn-connect-go", Button)
+        set_static(note, "Loading codespaces…", "muted")
+        try:
+            codespaces = await self.app.service.list_codespaces()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._codespaces = []
+            option_list.clear_options()
+            option_list.disabled = True
+            connect_button.disabled = True
+            set_static(note, f"Could not load codespaces: {friendly_error(exc)}", "error-text")
+            return
+        if not self.is_mounted:
+            return
+        self._codespaces = codespaces
+        option_list.clear_options()
+        if not codespaces:
+            option_list.disabled = True
+            connect_button.disabled = True
+            set_static(note, "No codespaces found. Create one first from the main menu.", "muted")
+            return
+        option_list.disabled = False
+        option_list.add_options(
+            [Option(codespace_option_text(cs), id=cs.name) for cs in codespaces]
+        )
+        option_list.highlighted = 0
+        connect_button.disabled = False
+        set_static(
+            note,
+            f"{len(codespaces)} codespace(s). Pick one and press Enter, or click Set up & connect.",
+            "muted",
+        )
+        option_list.focus()
+
+    @on(OptionList.OptionSelected, "#connect-list")
+    def _option_selected(self, event: OptionList.OptionSelected) -> None:
+        if self._busy or event.option.id is None:
+            return
+        self.start_connect(event.option.id)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "btn-connect-go":
+            self.start_connect()
+        elif button_id == "btn-connect-refresh":
+            self.action_refresh()
+        elif button_id in ("btn-connect-back", "btn-connect-cancel"):
+            self.action_back()
+
+    def start_connect(self, name: Optional[str] = None) -> None:
+        if self._busy:
+            return
+        if name is None:
+            option_list = self.query_one("#connect-list", OptionList)
+            index = option_list.highlighted
+            if index is None:
+                set_static(self.query_one("#connect-note", Static), "Select a codespace first.", "error-text")
+                return
+            option = option_list.get_option_at_index(index)
+            name = option.id
+        if not name or name not in {cs.name for cs in self._codespaces}:
+            return
+        self._pending_name = name
+        self._busy = True
+        self.query_one("#connect-idle-wrap", Vertical).add_class("hidden")
+        self.query_one("#connect-progress-wrap", Vertical).remove_class("hidden")
+        self.query_one("#connect-log", RichLog).clear()
+        self.query_one("#connect-progress-title", Static).update(f"Preparing {name}")
+        cancel = self.query_one("#btn-connect-cancel", Button)
+        cancel.label = "Cancel / Back"
+        cancel.disabled = False
+        set_static(self.query_one("#connect-progress-status", Static), f"Checking {name}…", "status-text")
+        self.run_connect()
+
+    def action_back(self) -> None:
+        if self._busy:
+            self.workers.cancel_group(self, "action")
+            self._busy = False
+        self.dismiss(None)
+
+    def action_refresh(self) -> None:
+        if not self._busy:
+            self.load_codespaces()
+
+    def action_new_codespace(self) -> None:
+        if not self._busy:
+            self.app.switch_screen(CreateScreen())
+
+    def _set_progress_title(self, text: str) -> None:
+        if self.is_mounted:
+            self.query_one("#connect-progress-title", Static).update(text)
+
+    def _set_progress_status(self, text: str, kind: str = "status-text") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#connect-progress-status", Static), text, kind)
+
+    def _log(self, line: str) -> None:
+        if self.is_mounted:
+            self.query_one("#connect-log", RichLog).write(strip_ansi(line))
+
+    @work(exclusive=True, group="action", exit_on_error=False)
+    async def run_connect(self) -> None:
+        name = self._pending_name
+        service = self.app.service
+        try:
+            self._log(f"Preparing codespace {name}…")
+
+            def on_event(message: str) -> None:
+                self._log(message)
+
+            def on_state(state: str) -> None:
+                self._set_progress_status(f"Waiting for {name} to become available… (state: {state})")
+
+            await service.ensure_available(
+                name,
+                timeout=self.app.poll_timeout,
+                interval=self.app.poll_interval,
+                on_progress=on_state,
+                on_event=on_event,
+            )
+            self._log(f"{name} is available.")
+            self._set_progress_title(f"Setting up OpenCode on {name}")
+            self._set_progress_status("Running setup over SSH (install OpenCode, refresh PATH, set model)…")
+            self._log("Running remote setup via gh codespace ssh…")
+            result = await service.setup_codespace(name, on_output=self._log)
+            if result.returncode != 0:
+                raise SetupError(friendly_error(GHCommandError(result)))
+            self._log(f"OpenCode installed, PATH refreshed, default model set to {MODEL}.")
+            self._set_progress_status("Setup complete. Opening interactive SSH shell…", "success-text")
+            self._busy = False
+            rc = self.app.run_interactive(["gh", "codespace", "ssh", "-c", name])
+            self._log(f"SSH session ended (exit code {rc}).")
+            self.dismiss(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._busy = False
+            message = friendly_error(exc)
+            self._set_progress_title("Setup failed")
+            self._set_progress_status(message, "error-text")
+            self._log(f"ERROR: {message}")
+            self.query_one("#btn-connect-cancel", Button).label = "Back to menu"
+
+
+class ConfirmDeleteScreen(ModalScreen[bool]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, codespaces: list[Codespace]) -> None:
+        super().__init__()
+        self.codespaces = codespaces
+
+    def compose(self) -> ComposeResult:
+        lines = "\n".join(
+            f"  • {cs.name}  ({cs.state})  {cs.repository}" for cs in self.codespaces
+        )
+        with Vertical(id="confirm-dialog"):
+            yield Static(f"Delete {len(self.codespaces)} codespace(s)?", id="confirm-title", markup=False)
+            yield Static(
+                "This permanently deletes the selected Codespaces. It cannot be undone.",
+                id="confirm-warning",
+                markup=False,
+            )
+            with VerticalScroll(id="confirm-body"):
+                yield Static(lines, markup=False)
+            with Horizontal(classes="button-row"):
+                yield Button("Cancel", id="confirm-cancel", variant="primary")
+                yield Button("Delete", id="confirm-delete", variant="error")
+
+    def on_mount(self) -> None:
+        self.query_one("#confirm-cancel", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "confirm-delete":
+            self.dismiss(True)
+        elif event.button.id == "confirm-cancel":
+            self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class ConfirmReplaceScreen(ModalScreen[bool]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, codespace: Codespace) -> None:
+        super().__init__()
+        self.codespace = codespace
+
+    def compose(self) -> ComposeResult:
+        cs = self.codespace
+        with Vertical(id="replace-dialog"):
+            yield Static(f"Replace {cs.name}?", id="replace-title", markup=False)
+            yield Static(
+                "Before deleting this Codespace, all changes will be committed and pushed to main "
+                "and its OpenCode chat history and sessions will be exported. The old Codespace "
+                "is then permanently deleted, a new one is created with the same repository, "
+                "region and machine, the OpenCode sessions are imported into the new Codespace, "
+                "and OpenCode opens with the exported chat text as a draft.",
+                id="replace-warning",
+                markup=False,
+            )
+            with VerticalScroll(id="replace-body"):
+                yield Static(
+                    f"Codespace: {cs.name}\nRepository: {cs.repository or 'unknown'}\n"
+                    f"Machine: {cs.machine_name or 'unknown'}",
+                    markup=False,
+                )
+            with Horizontal(classes="button-row"):
+                yield Button("Cancel", id="replace-cancel", variant="primary")
+                yield Button("Replace", id="replace-confirm", variant="warning")
+
+    def on_mount(self) -> None:
+        self.query_one("#replace-cancel", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "replace-confirm":
+            self.dismiss(True)
+        elif event.button.id == "replace-cancel":
+            self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class DeleteScreen(Screen[None]):
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("a", "toggle_all", "Select all"),
+        Binding("r", "refresh", "Refresh"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._codespaces: list[Codespace] = []
+        self._busy = False
+        self._confirm_open = False
+        self._active_operation = "Deletion"
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="screen-body"):
+            yield Static("Delete codespaces", classes="title")
+            yield Static(
+                "Select Codespaces to delete, or select exactly one and replace it "
+                "(commit/push to main, export chat, delete, recreate).",
+                classes="subtitle",
+            )
+            with Vertical(id="delete-idle-wrap", classes="panel list-panel"):
+                yield Static("Loading codespaces…", id="delete-note", classes="muted", markup=False)
+                yield SelectionList(id="delete-list", classes="cs-list", disabled=True)
+                with Horizontal(classes="button-row"):
+                    yield Button("Delete selected (0)", id="btn-delete-go", variant="error", disabled=True)
+                    yield Button("Replace selected", id="btn-replace-go", variant="warning", disabled=True)
+                    yield Button("Select all", id="btn-select-all")
+                with Horizontal(classes="button-row"):
+                    yield Button("Refresh", id="btn-delete-refresh")
+                    yield Button("Back", id="btn-delete-back")
+            with Vertical(id="delete-progress-wrap", classes="panel hidden"):
+                yield Static("Deleting codespaces", id="delete-progress-title", classes="progress-title")
+                yield Static("", id="delete-progress-status", classes="status-text")
+                yield RichLog(id="delete-log", max_lines=400, wrap=True, markup=False, classes="log")
+                with Horizontal(classes="button-row"):
+                    yield Button("Cancel", id="btn-delete-cancel")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    def _set_note(self, text: str, kind: str = "muted") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#delete-note", Static), text, kind)
+
+    def _set_progress_title(self, text: str) -> None:
+        if self.is_mounted:
+            self.query_one("#delete-progress-title", Static).update(text)
+
+    def _set_progress_status(self, text: str, kind: str = "status-text") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#delete-progress-status", Static), text, kind)
+
+    def _log(self, line: str) -> None:
+        if self.is_mounted:
+            self.query_one("#delete-log", RichLog).write(strip_ansi(line))
+
+    def _update_selection_ui(self) -> None:
+        if not self.is_mounted:
+            return
+        selection_list = self.query_one("#delete-list", SelectionList)
+        selected = len(selection_list.selected)
+        total = selection_list.option_count
+        delete_button = self.query_one("#btn-delete-go", Button)
+        replace_button = self.query_one("#btn-replace-go", Button)
+        select_button = self.query_one("#btn-select-all", Button)
+        delete_button.label = f"Delete selected ({selected})"
+        delete_button.disabled = selected == 0 or self._busy
+        replace_button.disabled = selected != 1 or self._busy
+        select_button.label = "Clear selection" if total and selected == total else "Select all"
+        select_button.disabled = total == 0 or self._busy
+
+    def _show_idle(self) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one("#delete-idle-wrap", Vertical).remove_class("hidden")
+        self.query_one("#delete-progress-wrap", Vertical).add_class("hidden")
+
+    async def _fetch_codespaces(self, note_prefix: str = "") -> None:
+        selection_list = self.query_one("#delete-list", SelectionList)
+        self._set_note("Loading codespaces…", "muted")
+        try:
+            codespaces = await self.app.service.list_codespaces()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._codespaces = []
+            selection_list.clear_options()
+            selection_list.disabled = True
+            self._update_selection_ui()
+            self._set_note(f"Could not load codespaces: {friendly_error(exc)}", "error-text")
+            return
+        if not self.is_mounted:
+            return
+        self._codespaces = codespaces
+        selection_list.clear_options()
+        if not codespaces:
+            selection_list.disabled = True
+            self._update_selection_ui()
+            prefix = f"{note_prefix} " if note_prefix else ""
+            self._set_note(f"{prefix}No codespaces to delete.", "muted")
+            return
+        selection_list.disabled = False
+        selection_list.add_options(
+            [Selection(codespace_selection_text(cs), cs.name) for cs in codespaces]
+        )
+        selection_list.highlighted = 0
+        self._update_selection_ui()
+        selection_list.focus()
+        message = (
+            f"{len(codespaces)} codespace(s). Space toggles a row, then Delete selected; "
+            "replace requires exactly one selection."
+        )
+        if note_prefix:
+            message = f"{note_prefix} {message}"
+        self._set_note(message, "muted")
+
+    @work(exclusive=True, group="load", exit_on_error=False)
+    async def refresh_list(self) -> None:
+        await self._fetch_codespaces()
+
+    @on(SelectionList.SelectedChanged, "#delete-list")
+    def _selection_changed(self, event: SelectionList.SelectedChanged) -> None:
+        if self.is_mounted:
+            self._update_selection_ui()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "btn-delete-go":
+            self._request_delete()
+        elif button_id == "btn-replace-go":
+            self._request_replace()
+        elif button_id == "btn-select-all":
+            self.action_toggle_all()
+        elif button_id == "btn-delete-refresh":
+            self.action_refresh()
+        elif button_id in ("btn-delete-back", "btn-delete-cancel"):
+            self.action_back()
+
+    def _request_delete(self) -> None:
+        if self._busy or self._confirm_open:
+            return
+        selection_list = self.query_one("#delete-list", SelectionList)
+        names = list(selection_list.selected)
+        if not names:
+            self._set_note("Select at least one codespace first.", "warning")
+            return
+        by_name = {cs.name: cs for cs in self._codespaces}
+        selected = [by_name[name] for name in names if name in by_name]
+        if not selected:
+            return
+        self._confirm_open = True
+        self.app.push_screen(ConfirmDeleteScreen(selected), callback=self._handle_confirm)
+
+    def _handle_confirm(self, confirmed: Optional[bool]) -> None:
+        self._confirm_open = False
+        if not confirmed or not self.is_mounted or self._busy:
+            return
+        selection_list = self.query_one("#delete-list", SelectionList)
+        names = list(selection_list.selected)
+        if names:
+            self._start_delete(names)
+
+    def _start_delete(self, names: list[str]) -> None:
+        self._busy = True
+        self._active_operation = "Deletion"
+        self.query_one("#delete-idle-wrap", Vertical).add_class("hidden")
+        self.query_one("#delete-progress-wrap", Vertical).remove_class("hidden")
+        self.query_one("#delete-log", RichLog).clear()
+        self.query_one("#delete-progress-title", Static).update("Deleting codespaces")
+        self.query_one("#btn-delete-cancel", Button).label = "Cancel deletion"
+        self._set_progress_status(f"Deleting {len(names)} codespace(s)…", "status-text")
+        self.delete_worker(list(names))
+
+    def _request_replace(self) -> None:
+        if self._busy or self._confirm_open:
+            return
+        selection_list = self.query_one("#delete-list", SelectionList)
+        names = list(selection_list.selected)
+        if len(names) != 1:
+            self._set_note("Select exactly one codespace to replace.", "warning")
+            return
+        by_name = {cs.name: cs for cs in self._codespaces}
+        codespace = by_name.get(names[0])
+        if codespace is None:
+            return
+        self._confirm_open = True
+        self.app.push_screen(
+            ConfirmReplaceScreen(codespace),
+            callback=lambda confirmed: self._handle_replace_confirm(confirmed, codespace),
+        )
+
+    def _handle_replace_confirm(
+        self, confirmed: Optional[bool], codespace: Codespace
+    ) -> None:
+        self._confirm_open = False
+        if not confirmed or not self.is_mounted or self._busy:
+            return
+        self._start_replace(codespace)
+
+    def _start_replace(self, codespace: Codespace) -> None:
+        self._busy = True
+        self._active_operation = "Replacement"
+        self.query_one("#delete-idle-wrap", Vertical).add_class("hidden")
+        self.query_one("#delete-progress-wrap", Vertical).remove_class("hidden")
+        self.query_one("#delete-log", RichLog).clear()
+        self.query_one("#delete-progress-title", Static).update(f"Replacing {codespace.name}")
+        self.query_one("#btn-delete-cancel", Button).label = "Cancel replacement"
+        self._set_progress_status(f"Preparing to replace {codespace.name}…", "status-text")
+        self.replace_worker(codespace)
+
+    def action_back(self) -> None:
+        if self._busy:
+            self.workers.cancel_group(self, "action")
+            self._busy = False
+            self._show_idle()
+            self._set_note(f"{self._active_operation} cancelled; reloading list…", "muted")
+            self.refresh_list()
+        else:
+            self.dismiss(None)
+
+    def action_toggle_all(self) -> None:
+        if self._busy or self._confirm_open:
+            return
+        selection_list = self.query_one("#delete-list", SelectionList)
+        if selection_list.disabled or selection_list.option_count == 0:
+            return
+        if len(selection_list.selected) == selection_list.option_count:
+            selection_list.deselect_all()
+        else:
+            selection_list.select_all()
+        self._update_selection_ui()
+
+    def action_refresh(self) -> None:
+        if not self._busy:
+            self.refresh_list()
+
+    @work(exclusive=True, group="action", exit_on_error=False)
+    async def delete_worker(self, names: list[str]) -> None:
+        service = self.app.service
+        deleted = 0
+        failures: list[tuple[str, str]] = []
+        try:
+            total = len(names)
+            for index, name in enumerate(names, 1):
+                self._set_progress_status(f"Deleting {name} ({index}/{total})…")
+                self._log(f"Deleting {name}…")
+                try:
+                    await service.delete_codespace(name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    message = friendly_error(exc)
+                    failures.append((name, message))
+                    self._log(f"ERROR deleting {name}: {message}")
+                else:
+                    deleted += 1
+                    self._log(f"Deleted {name}")
+            summary = f"Deleted {deleted} of {total} codespace(s)."
+            if failures:
+                summary += " Failed: " + "; ".join(f"{name} ({error})" for name, error in failures)
+            if not self.is_mounted:
+                return
+            self._busy = False
+            self._show_idle()
+            self.app.notify(
+                summary,
+                title="Codespaces",
+                severity="information" if not failures else "warning",
+                timeout=6,
+            )
+            await self._fetch_codespaces(note_prefix=summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._busy = False
+            self._show_idle()
+            message = friendly_error(exc)
+            self.app.notify(f"Delete failed: {message}", title="Codespaces", severity="error", timeout=6)
+            await self._fetch_codespaces(note_prefix=f"Delete failed: {message}")
+
+    @work(exclusive=True, group="action", exit_on_error=False)
+    async def replace_worker(self, codespace: Codespace) -> None:
+        service = self.app.service
+        old_name = codespace.name
+        new_name = ""
+        preserved: Optional[PreservedHistory] = None
+        try:
+            self._set_progress_status(f"Ensuring {old_name} is available…")
+            self._log(f"Ensuring {old_name} is available…")
+
+            def on_state(state: str) -> None:
+                self._set_progress_status(
+                    f"Waiting for {old_name} to become available… (state: {state})"
+                )
+
+            await service.ensure_available(
+                old_name,
+                timeout=self.app.poll_timeout,
+                interval=self.app.poll_interval,
+                on_progress=on_state,
+                on_event=self._log,
+            )
+            self._log(f"{old_name} is available.")
+
+            self._set_progress_status(f"Inspecting {old_name}…")
+            details = await service.get_codespace_details(old_name)
+            repo = details.repository or codespace.repository
+            region = details.location or DEFAULT_REGION
+            machine = details.machine_name or codespace.machine_name or fallback_machines()[0].name
+            display_name = details.display_name or codespace.display_name
+            if not valid_repo(repo):
+                raise SetupError(f"Cannot replace {old_name}: unknown repository {repo!r}")
+            self._log(
+                f"Replacement target: {repo} (branch {REPLACEMENT_BRANCH}), "
+                f"{region}, {machine}"
+            )
+
+            self._set_progress_title(f"Saving changes in {old_name}")
+            self._set_progress_status(
+                "Committing and pushing all changes to main, and exporting OpenCode chat history and sessions…"
+            )
+            self._log(
+                "Committing and pushing all changes to main, and exporting OpenCode chat history and sessions…"
+            )
+            preserved = await service.preserve_codespace(old_name, on_output=self._log)
+            self._log(f"Saved local chat history export: {preserved.local_path}")
+            if preserved.sessions_path:
+                self._log(f"Saved local OpenCode sessions backup: {preserved.sessions_path}")
+            self._log(
+                f"Preserved {len(preserved.text)} characters of OpenCode chat history "
+                f"and {preserved.session_count} OpenCode session(s)."
+            )
+
+            self._set_progress_title(f"Deleting {old_name}")
+            self._set_progress_status(f"Deleting old codespace {old_name}…")
+            self._log(f"Deleting old codespace {old_name}…")
+            await service.delete_codespace(old_name)
+            self._log(f"Deleted {old_name}.")
+
+            self._set_progress_title(f"Creating replacement for {old_name}")
+            self._set_progress_status(
+                f"Creating new codespace from {repo} ({REPLACEMENT_BRANCH})…"
+            )
+            self._log(
+                f"Creating new codespace from {repo} on {REPLACEMENT_BRANCH} "
+                f"in {region} with {machine}…"
+            )
+            new_name = await service.create_codespace(
+                repo, REPLACEMENT_BRANCH, region, machine, display_name
+            )
+            self._log(f"Created replacement codespace: {new_name}")
+
+            self._set_progress_title(f"Waiting for {new_name}")
+            self._set_progress_status(f"Waiting for {new_name} to become available…")
+
+            def on_wait(state: str) -> None:
+                self._set_progress_status(
+                    f"Waiting for {new_name} to become available… (state: {state})"
+                )
+
+            await service.wait_until_available(
+                new_name,
+                timeout=self.app.poll_timeout,
+                interval=self.app.poll_interval,
+                on_progress=on_wait,
+            )
+            self._log(f"{new_name} is available.")
+
+            self._set_progress_title(f"Setting up OpenCode on {new_name}")
+            self._set_progress_status(
+                "Running setup over SSH (install OpenCode, refresh PATH, set model)…"
+            )
+            self._log("Running remote setup via gh codespace ssh…")
+            result = await service.setup_codespace(new_name, on_output=self._log)
+            if result.returncode != 0:
+                raise SetupError(friendly_error(GHCommandError(result)))
+            self._log(f"OpenCode installed, PATH refreshed, default model set to {MODEL}.")
+
+            self._set_progress_title(f"Restoring chat data to {new_name}")
+            self._set_progress_status(
+                f"Copying exported chat history to ~/{HISTORY_FILENAME} in {new_name}…"
+            )
+            await service.upload_history(new_name, preserved.text)
+            self._log(f"Copied chat history to ~/{HISTORY_FILENAME} in {new_name}.")
+
+            if preserved.session_count:
+                count = preserved.session_count
+                self._set_progress_title(f"Migrating OpenCode sessions to {new_name}")
+                self._set_progress_status(
+                    f"Copying and importing {count} OpenCode session(s) into {new_name}…"
+                )
+                self._log(
+                    f"Copying {count} OpenCode session(s) to ~/{SESSIONS_FILENAME} in {new_name}…"
+                )
+                await service.upload_sessions(new_name, preserved.sessions_json)
+                self._log(f"Importing {count} OpenCode session(s) into OpenCode on {new_name}…")
+                result = await service.import_sessions(new_name, on_output=self._log)
+                if result.returncode != 0:
+                    raise SetupError(friendly_error(GHCommandError(result)))
+                self._log(f"Migrated {count} OpenCode session(s) into {new_name}.")
+            else:
+                self._log("No OpenCode chat sessions to migrate.")
+
+            self._set_progress_title(f"Opening OpenCode on {new_name}")
+            self._set_progress_status(
+                "Opening OpenCode with the exported chat history as the draft prompt…",
+                "success-text",
+            )
+            self.app.notify(
+                f"Replaced {old_name} with {new_name}. Local chat history: {preserved.local_path}",
+                title="Codespaces",
+                severity="information",
+                timeout=8,
+            )
+            self._busy = False
+            rc = self.app.run_interactive(
+                [
+                    "gh",
+                    "codespace",
+                    "ssh",
+                    "-c",
+                    new_name,
+                    "--",
+                    build_launch_with_draft_remote_command(),
+                ]
+            )
+            self._log(f"OpenCode session ended (exit code {rc}).")
+            if self.is_mounted:
+                self.dismiss(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._busy = False
+            message = friendly_error(exc)
+            self._set_progress_title("Replacement failed")
+            self._set_progress_status(message, "error-text")
+            self._log(f"ERROR: {message}")
+            if preserved is not None:
+                if preserved.local_path:
+                    self._log(f"Exported chat history backup: {preserved.local_path}")
+                if preserved.sessions_path:
+                    self._log(f"Exported OpenCode sessions backup: {preserved.sessions_path}")
+            if new_name:
+                self._log(f"Replacement codespace: {new_name}")
+            self.query_one("#btn-delete-cancel", Button).label = "Back to menu"
+
+
+class ConfirmStopScreen(ModalScreen[bool]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, codespaces: list[Codespace]) -> None:
+        super().__init__()
+        self.codespaces = codespaces
+
+    def compose(self) -> ComposeResult:
+        lines = "\n".join(
+            f"  • {cs.name}  ({cs.state})  {cs.repository}" for cs in self.codespaces
+        )
+        with Vertical(id="stop-dialog"):
+            yield Static(f"Stop {len(self.codespaces)} codespace(s)?", id="stop-title", markup=False)
+            yield Static(
+                "This stops the selected running Codespaces. Their data and changes are "
+                "preserved; you can start them again later.",
+                id="stop-warning",
+                markup=False,
+            )
+            with VerticalScroll(id="stop-body"):
+                yield Static(lines, markup=False)
+            with Horizontal(classes="button-row"):
+                yield Button("Cancel", id="stop-confirm-cancel", variant="primary")
+                yield Button("Stop", id="stop-confirm-ok", variant="warning")
+
+    def on_mount(self) -> None:
+        self.query_one("#stop-confirm-cancel", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "stop-confirm-ok":
+            self.dismiss(True)
+        elif event.button.id == "stop-confirm-cancel":
+            self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class StopScreen(Screen[None]):
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("a", "toggle_all", "Select all"),
+        Binding("r", "refresh", "Refresh"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._codespaces: list[Codespace] = []
+        self._busy = False
+        self._confirm_open = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="screen-body"):
+            yield Static("Stop running codespaces", classes="title")
+            yield Static(
+                "Select one or more running Codespaces to stop. Stopping preserves their data.",
+                classes="subtitle",
+            )
+            with Vertical(id="stop-idle-wrap", classes="panel list-panel"):
+                yield Static("Loading codespaces…", id="stop-note", classes="muted", markup=False)
+                yield SelectionList(id="stop-list", classes="cs-list", disabled=True)
+                with Horizontal(classes="button-row"):
+                    yield Button("Stop selected (0)", id="btn-stop-go", variant="warning", disabled=True)
+                    yield Button("Select all", id="btn-stop-select-all")
+                    yield Button("Refresh", id="btn-stop-refresh")
+                    yield Button("Back", id="btn-stop-back")
+            with Vertical(id="stop-progress-wrap", classes="panel hidden"):
+                yield Static("Stopping codespaces", id="stop-progress-title", classes="progress-title")
+                yield Static("", id="stop-progress-status", classes="status-text")
+                yield RichLog(id="stop-log", max_lines=400, wrap=True, markup=False, classes="log")
+                with Horizontal(classes="button-row"):
+                    yield Button("Cancel", id="btn-stop-cancel")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    def _set_note(self, text: str, kind: str = "muted") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#stop-note", Static), text, kind)
+
+    def _set_progress_status(self, text: str, kind: str = "status-text") -> None:
+        if self.is_mounted:
+            set_static(self.query_one("#stop-progress-status", Static), text, kind)
+
+    def _log(self, line: str) -> None:
+        if self.is_mounted:
+            self.query_one("#stop-log", RichLog).write(strip_ansi(line))
+
+    def _update_selection_ui(self) -> None:
+        if not self.is_mounted:
+            return
+        selection_list = self.query_one("#stop-list", SelectionList)
+        selected = len(selection_list.selected)
+        total = selection_list.option_count
+        stop_button = self.query_one("#btn-stop-go", Button)
+        select_button = self.query_one("#btn-stop-select-all", Button)
+        stop_button.label = f"Stop selected ({selected})"
+        stop_button.disabled = selected == 0 or self._busy
+        select_button.label = "Clear selection" if total and selected == total else "Select all"
+        select_button.disabled = total == 0 or self._busy
+
+    def _show_idle(self) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one("#stop-idle-wrap", Vertical).remove_class("hidden")
+        self.query_one("#stop-progress-wrap", Vertical).add_class("hidden")
+
+    async def _fetch_codespaces(self, note_prefix: str = "") -> None:
+        selection_list = self.query_one("#stop-list", SelectionList)
+        self._set_note("Loading codespaces…", "muted")
+        try:
+            codespaces = await self.app.service.list_codespaces()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._codespaces = []
+            selection_list.clear_options()
+            selection_list.disabled = True
+            self._update_selection_ui()
+            self._set_note(f"Could not load codespaces: {friendly_error(exc)}", "error-text")
+            return
+        if not self.is_mounted:
+            return
+        running = [cs for cs in codespaces if is_running(cs)]
+        self._codespaces = running
+        selection_list.clear_options()
+        prefix = f"{note_prefix} " if note_prefix else ""
+        if not running:
+            selection_list.disabled = True
+            self._update_selection_ui()
+            self._set_note(f"{prefix}No running codespaces to stop.", "muted")
+            return
+        selection_list.disabled = False
+        selection_list.add_options(
+            [Selection(codespace_selection_text(cs), cs.name) for cs in running]
+        )
+        selection_list.highlighted = 0
+        self._update_selection_ui()
+        selection_list.focus()
+        self._set_note(
+            f"{prefix}{len(running)} running codespace(s) of {len(codespaces)} total. "
+            "Space toggles a row, then Stop selected.",
+            "muted",
+        )
+
+    @work(exclusive=True, group="stop-load", exit_on_error=False)
+    async def refresh_list(self) -> None:
+        await self._fetch_codespaces()
+
+    @on(SelectionList.SelectedChanged, "#stop-list")
+    def _selection_changed(self, event: SelectionList.SelectedChanged) -> None:
+        if self.is_mounted:
+            self._update_selection_ui()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "btn-stop-go":
+            self._request_stop()
+        elif button_id == "btn-stop-select-all":
+            self.action_toggle_all()
+        elif button_id == "btn-stop-refresh":
+            self.action_refresh()
+        elif button_id in ("btn-stop-back", "btn-stop-cancel"):
+            self.action_back()
+
+    def _request_stop(self) -> None:
+        if self._busy or self._confirm_open:
+            return
+        selection_list = self.query_one("#stop-list", SelectionList)
+        names = list(selection_list.selected)
+        if not names:
+            self._set_note("Select at least one running codespace first.", "warning")
+            return
+        by_name = {cs.name: cs for cs in self._codespaces}
+        selected = [by_name[name] for name in names if name in by_name]
+        if not selected:
+            return
+        self._confirm_open = True
+        self.app.push_screen(ConfirmStopScreen(selected), callback=self._handle_confirm)
+
+    def _handle_confirm(self, confirmed: Optional[bool]) -> None:
+        self._confirm_open = False
+        if not confirmed or not self.is_mounted or self._busy:
+            return
+        selection_list = self.query_one("#stop-list", SelectionList)
+        names = list(selection_list.selected)
+        if names:
+            self._start_stop(names)
+
+    def _start_stop(self, names: list[str]) -> None:
+        self._busy = True
+        self.query_one("#stop-idle-wrap", Vertical).add_class("hidden")
+        self.query_one("#stop-progress-wrap", Vertical).remove_class("hidden")
+        self.query_one("#stop-log", RichLog).clear()
+        self.query_one("#stop-progress-title", Static).update("Stopping codespaces")
+        self.query_one("#btn-stop-cancel", Button).label = "Cancel stop"
+        self._set_progress_status(f"Stopping {len(names)} codespace(s)…", "status-text")
+        self.stop_worker(list(names))
+
+    def action_back(self) -> None:
+        if self._busy:
+            self.workers.cancel_group(self, "stop-action")
+            self._busy = False
+            self._show_idle()
+            self._set_note("Stop cancelled; reloading list…", "muted")
+            self.refresh_list()
+        else:
+            self.dismiss(None)
+
+    def action_toggle_all(self) -> None:
+        if self._busy or self._confirm_open:
+            return
+        selection_list = self.query_one("#stop-list", SelectionList)
+        if selection_list.disabled or selection_list.option_count == 0:
+            return
+        if len(selection_list.selected) == selection_list.option_count:
+            selection_list.deselect_all()
+        else:
+            selection_list.select_all()
+        self._update_selection_ui()
+
+    def action_refresh(self) -> None:
+        if not self._busy:
+            self.refresh_list()
+
+    @work(exclusive=True, group="stop-action", exit_on_error=False)
+    async def stop_worker(self, names: list[str]) -> None:
+        service = self.app.service
+        stopped = 0
+        failures: list[tuple[str, str]] = []
+        try:
+            total = len(names)
+            for index, name in enumerate(names, 1):
+                self._set_progress_status(f"Stopping {name} ({index}/{total})…")
+                self._log(f"Stopping {name}…")
+                try:
+                    await service.stop_codespace(name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    message = friendly_error(exc)
+                    failures.append((name, message))
+                    self._log(f"ERROR stopping {name}: {message}")
+                else:
+                    stopped += 1
+                    self._log(f"Stopped {name}")
+            summary = f"Stopped {stopped} of {total} codespace(s)."
+            if failures:
+                summary += " Failed: " + "; ".join(f"{name} ({error})" for name, error in failures)
+            if not self.is_mounted:
+                return
+            self._busy = False
+            self._show_idle()
+            self.app.notify(
+                summary,
+                title="Codespaces",
+                severity="information" if not failures else "warning",
+                timeout=6,
+            )
+            await self._fetch_codespaces(note_prefix=summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.is_mounted:
+                return
+            self._busy = False
+            self._show_idle()
+            message = friendly_error(exc)
+            self.app.notify(f"Stop failed: {message}", title="Codespaces", severity="error", timeout=6)
+            await self._fetch_codespaces(note_prefix=f"Stop failed: {message}")
+
+
+class CodespaceApp(App[None]):
+    TITLE = "Codespaces · OpenCode"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = CSS
+    BINDINGS = [Binding("ctrl+q", "quit_app", "Quit", show=False, priority=True)]
+
+    def __init__(
+        self,
+        service: Optional[GitHubService] = None,
+        *,
+        interactive_runner: Optional[Callable[[list[str]], int]] = None,
+        start_screen: str = "home",
+        poll_timeout: float = 900.0,
+        poll_interval: float = 3.0,
+    ) -> None:
+        super().__init__()
+        self.service = service or GitHubService()
+        self._interactive_runner = interactive_runner
+        self.start_screen = start_screen
+        self.poll_timeout = poll_timeout
+        self.poll_interval = poll_interval
+
+    def on_mount(self) -> None:
+        self.push_screen(HomeScreen())
+        if self.start_screen == "create":
+            # Keep Home below the picker so Back/Cancel/escape returns to the dashboard.
+            self.push_screen(CreateScreen())
+
+    def run_interactive(self, args: list[str]) -> int:
+        """Suspend the TUI and run an interactive command (SSH or gh auth)."""
+        if self._interactive_runner is not None:
+            return self._interactive_runner(args)
+        with self.suspend():
+            try:
+                return subprocess.run(args).returncode
+            except FileNotFoundError:
+                print(f"error: {args[0]} not found", file=sys.stderr)
+                return 127
+
+    def action_quit_app(self) -> None:
+        self.exit()
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="codespace-tui",
+        description=(
+            "Create a GitHub Codespace, install OpenCode over SSH, refresh PATH, "
+            "set the default OpenCode model, and open an SSH shell. Also connects to, "
+            "replaces (commit/push to main, migrate OpenCode sessions and chat history), "
+            "stops, and deletes Codespaces."
+        ),
+    )
+    parser.add_argument(
+        "--menu",
+        "--pick",
+        dest="menu",
+        action="store_true",
+        help="Open the New codespace screen (region & cores picker) directly.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    app = CodespaceApp(start_screen="create" if args.menu else "home")
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
