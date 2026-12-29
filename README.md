@@ -13,6 +13,8 @@ A terminal UI for creating, connecting to, managing, stopping, and replacing Git
   5. Installs OpenCode, imports the exported sessions into the new Codespace, uploads the chat history text, and opens OpenCode with the history pre-filled as the draft prompt.
   - Replacement aborts before deletion if commit, push, or export fails.
   - Local backups are saved under `$XDG_STATE_HOME/openspaces-tui/exports/` or `~/.local/state/openspaces-tui/exports/`.
+  - Imported session JSON is sanitized to drop transient provider/quota failure state, so an old free-usage-limit error does not show up in the new Codespace. Provider-side quotas are tied to the account/server and are not reset by replacing a Codespace.
+  - The history is inserted into the prompt with bracketed paste, not auto-submitted, so opening the new Codespace does not immediately trigger a model request.
   - Drafts over 100 KB are not passed on the command line; OpenCode receives a pointer to `~/opencode-chat-history.txt` instead.
 - **Stop running**: select one or more running Codespaces and stop them without deleting their data.
 - **Delete**: select one or more Codespaces and delete them after confirmation.

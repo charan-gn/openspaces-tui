@@ -8,14 +8,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
+import os
+import pty
+import select
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 from pathlib import Path
 
 import pytest
@@ -1266,6 +1273,7 @@ def test_replace_flow_confirm_cancel_and_full_sequence(mod):
                     "-c",
                     "cs-test",
                     "--",
+                    "-t",
                     mod.build_launch_with_draft_remote_command(),
                 ]
             ]
@@ -2774,6 +2782,53 @@ fi
 '''
 
 
+FAKE_OPENCODE_LIMIT_EXPORT = '''#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "session" ] && [ "${2:-}" = "list" ]; then
+  printf '%s\\n' '[{"id":"ses_limit","title":"Limit session","created":1700000000000,"directory":"/workspaces/demo"}]'
+elif [ "${1:-}" = "session" ] && [ "${2:-}" = "export" ]; then
+  printf '%s\\n' '{"info":{"id":"ses_limit","title":"Limit session","outcome":"failed","time":{"created":1700000000000,"updated":1700000001000,"busy":1700000000100,"idle":1700000000200,"viewed":1700000000200}},"messages":[{"type":"user","text":"hello","files":[]},{"type":"assistant","agent":"build","finish":"error","content":[],"error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"retryAfterMs":3600000}},{"type":"idle","outcome":"failed","error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"retryAfterMs":3600000}}]}'
+else
+  exit 1
+fi
+'''
+
+
+FAKE_OPENCODE_DRAFT = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import tty
+
+with open(os.environ["FAKE_OPENCODE_ARGS"], "w", encoding="utf-8") as handle:
+    json.dump(sys.argv[1:], handle)
+tty.setraw(0)
+os.write(1, b"\x1b[?1049hAsk anything")
+received = bytearray()
+while True:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    received.extend(chunk)
+    with open(os.environ["FAKE_OPENCODE_INPUT"], "wb") as handle:
+        handle.write(received)
+    os.write(1, chunk)
+    if b"\r" in chunk:
+        break
+os.write(1, b"\x1b[?1049l")
+'''
+
+
+FAKE_OPENCODE_ARGS_ONLY = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["FAKE_OPENCODE_ARGS"], "w", encoding="utf-8") as handle:
+    json.dump(sys.argv[1:], handle)
+'''
+
+
 FAKE_OPENCODE_IMPORT = '''#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "--standalone" ]; then shift; fi
@@ -2857,7 +2912,7 @@ def run_preserve_script(mod, repo: Path, home: Path):
 
 def install_fake_opencode(home: Path, script: str) -> Path:
     bindir = home / ".opencode" / "bin"
-    bindir.mkdir(parents=True)
+    bindir.mkdir(parents=True, exist_ok=True)
     exe = bindir / "opencode"
     exe.write_text(script)
     exe.chmod(0o755)
@@ -3259,6 +3314,34 @@ def test_remote_import_sessions_script_reports_failures(mod):
         assert "failed to import OpenCode sessions" in result.stderr
 
 
+def test_remote_preserve_script_strips_transient_limit_errors(mod):
+    with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
+        root = Path(td)
+        home, repo, _remote = make_preserve_repo(root, branch="main")
+        install_fake_opencode(home, FAKE_OPENCODE_LIMIT_EXPORT)
+
+        result = run_preserve_script(mod, repo, home)
+        assert result.returncode == 0, result.stderr
+        sessions_raw = mod.extract_sessions_payload(result.stdout)
+        history = mod.extract_history_payload(result.stdout)
+        for text in (sessions_raw, history):
+            assert "Free usage limit reached" not in text
+            assert "provider.free-limit" not in text
+        bundle = json.loads(sessions_raw)
+        session = bundle["sessions"][0]
+        assert session["info"]["id"] == "ses_limit"
+        assert "outcome" not in session["info"]
+        assert "idle" not in session["info"]["time"]
+        assert [msg["type"] for msg in session["messages"]] == ["user"]
+        assert session["messages"][0]["text"] == "hello"
+        history_file = (home / "opencode-chat-history.txt").read_text()
+        assert "Free usage limit reached" not in history_file
+        assert "[user]" in history_file and "hello" in history_file
+        assert "Free usage limit reached" not in (
+            home / "opencode-sessions.json"
+        ).read_text()
+
+
 def test_remote_preserve_script_push_failure_does_not_emit_history(mod):
     with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
         root = Path(td)
@@ -3276,23 +3359,99 @@ def test_remote_preserve_script_push_failure_does_not_emit_history(mod):
         assert not (home / "opencode-chat-history.txt").exists()
 
 
-def test_launch_with_draft_command_loads_history_file_as_prompt(mod):
+def run_launch_in_pty(remote_command, root, env, input_path, args_path, timeout=10):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    proc = subprocess.Popen(
+        ["bash", "-c", remote_command],
+        cwd=root,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+    )
+    os.close(slave)
+    os.set_blocking(master, False)
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    saw_draft = False
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except (BlockingIOError, OSError):
+                    chunk = b""
+                if chunk:
+                    output.extend(chunk)
+            if input_path.exists():
+                try:
+                    content = input_path.read_bytes()
+                except OSError:
+                    content = b""
+                if b"\x1b[201~" in content:
+                    assert b"\r" not in content, "draft was submitted automatically"
+                    saw_draft = True
+                    break
+        assert saw_draft, f"draft was not injected: {output!r}"
+        os.write(master, b"\r")
+        proc.wait(timeout=5)
+        assert proc.returncode == 0, output.decode("utf-8", "replace")
+        return input_path.read_bytes(), json.loads(args_path.read_text(encoding="utf-8"))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        os.close(master)
+
+
+def test_launch_with_draft_command_loads_history_file_as_draft(mod):
     with tempfile.TemporaryDirectory(dir=TMP_ROOT) as td:
         root = Path(td)
         home = root / "home"
-        install_fake_opencode(
-            home,
-            "#!/usr/bin/env bash\n"
-            ': > "$HOME/opencode-args.txt"\n'
-            'for arg in "$@"; do printf "%s\\n" "$arg" >> "$HOME/opencode-args.txt"; done\n',
-        )
+        home.mkdir()
+        args_path = root / "opencode-args.json"
+        input_path = root / "opencode-input.bin"
+        install_fake_opencode(home, FAKE_OPENCODE_DRAFT)
         history = home / mod.HISTORY_FILENAME
         history.write_text("history line 1\nhistory line 2\n")
         env = remote_env(home)
+        env["TERM"] = "xterm-256color"
+        env["FAKE_OPENCODE_ARGS"] = str(args_path)
+        env["FAKE_OPENCODE_INPUT"] = str(input_path)
         remote_command = mod.build_launch_with_draft_remote_command()
         assert remote_command.startswith("bash -lc '")
+        received, args = run_launch_in_pty(
+            remote_command, root, env, input_path, args_path
+        )
+        assert args == ["--standalone"]
+        assert received == (
+            b"\x1b[200~history line 1\nhistory line 2\n\x1b[201~\r"
+        )
+
+        input_path.unlink()
+        history.write_text("x" * (mod.MAX_DRAFT_BYTES + 1))
+        expected_message = (
+            f"OpenCode chat history is larger than {mod.MAX_DRAFT_BYTES} bytes and could "
+            f"not be pre-filled as a draft. It was saved to ~/{mod.HISTORY_FILENAME}."
+        )
+        received, args = run_launch_in_pty(
+            remote_command, root, env, input_path, args_path
+        )
+        assert args == ["--standalone"]
+        assert received == (
+            b"\x1b[200~" + expected_message.encode("utf-8") + b"\x1b[201~\r"
+        )
+
+        history.write_text("")
+        args_path.unlink()
+        install_fake_opencode(home, FAKE_OPENCODE_ARGS_ONLY)
         result = subprocess.run(
-            # Simulate the remote login shell receiving one OpenSSH command arg.
             ["bash", "-c", remote_command],
             cwd=root,
             text=True,
@@ -3301,36 +3460,4 @@ def test_launch_with_draft_command_loads_history_file_as_prompt(mod):
             timeout=15,
         )
         assert result.returncode == 0, result.stderr
-        assert (home / "opencode-args.txt").read_text().splitlines() == [
-            "--prompt",
-            "history line 1",
-            "history line 2",
-        ]
-
-        history.write_text("")
-        result = subprocess.run(
-            ["bash", "-c", mod.build_launch_with_draft_remote_command()],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            env=env,
-            timeout=15,
-        )
-        assert result.returncode == 0, result.stderr
-        assert (home / "opencode-args.txt").read_text() == ""
-
-        history.write_text("x" * (mod.MAX_DRAFT_BYTES + 1))
-        result = subprocess.run(
-            ["bash", "-c", mod.build_launch_with_draft_remote_command()],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            env=env,
-            timeout=15,
-        )
-        assert result.returncode == 0, result.stderr
-        assert (home / "opencode-args.txt").read_text().splitlines() == [
-            "--prompt",
-            f"OpenCode chat history is larger than {mod.MAX_DRAFT_BYTES} bytes and could "
-            f"not be pre-filled as a draft. It was saved to ~/{mod.HISTORY_FILENAME}.",
-        ]
+        assert json.loads(args_path.read_text(encoding="utf-8")) == ["--standalone"]

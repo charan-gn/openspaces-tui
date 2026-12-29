@@ -842,6 +842,92 @@ def truncate(text, limit=4000):
         return text
     return text[:limit] + "\n... [truncated]"
 
+TRANSIENT_PROVIDER_ERROR_TYPES = {
+    "provider.free-limit",
+    "provider.go-limit",
+    "provider.go-access",
+    "provider.rate-limit",
+    "provider.quota",
+}
+
+TRANSIENT_PROVIDER_ERROR_MARKERS = (
+    "FreeUsageLimitError",
+    "GoUsageLimitError",
+    "BudgetLimitError",
+    "FreeLimitGoActiveError",
+    "Free usage limit reached",
+)
+
+def is_transient_provider_error(error):
+    if not isinstance(error, dict):
+        return False
+    if str(error.get("type") or "") in TRANSIENT_PROVIDER_ERROR_TYPES:
+        return True
+    texts = [str(error.get("message") or "")]
+    response = error.get("response")
+    if isinstance(response, dict):
+        texts.append(str(response.get("body") or ""))
+    return any(
+        marker in text
+        for text in texts
+        for marker in TRANSIENT_PROVIDER_ERROR_MARKERS
+    )
+
+def sanitize_session_export(data):
+    if not isinstance(data, dict):
+        return data
+    data = dict(data)
+    removed_transient = False
+    if is_transient_provider_error(data.get("error")):
+        data.pop("error", None)
+        removed_transient = True
+    info = data.get("info")
+    if isinstance(info, dict):
+        info = dict(info)
+        data["info"] = info
+        if is_transient_provider_error(info.get("error")):
+            info.pop("error", None)
+            removed_transient = True
+    messages = data.get("messages")
+    if isinstance(messages, list):
+        cleaned = []
+        for original in messages:
+            if not isinstance(original, dict) or not is_transient_provider_error(
+                original.get("error")
+            ):
+                cleaned.append(original)
+                continue
+            removed_transient = True
+            msg = dict(original)
+            msg.pop("error", None)
+            msg.pop("retry", None)
+            mtype = str(msg.get("type") or "")
+            if mtype == "assistant":
+                msg.pop("finish", None)
+                content = msg.get("content")
+                has_content = bool(msg.get("text")) or bool(content)
+                if not has_content:
+                    continue
+                cleaned.append(msg)
+            elif mtype == "idle":
+                msg.pop("outcome", None)
+                if not any(k not in ("type", "time", "id") for k in msg):
+                    continue
+                cleaned.append(msg)
+            else:
+                msg.pop("outcome", None)
+                cleaned.append(msg)
+        data["messages"] = cleaned
+    if removed_transient and isinstance(info, dict):
+        if info.get("outcome") in ("failed", "error"):
+            info.pop("outcome", None)
+        times = info.get("time")
+        if isinstance(times, dict):
+            times = dict(times)
+            times.pop("idle", None)
+            info["time"] = times
+    return data
+
 def render_tool(name, state):
     lines = ["[tool: " + (name or "unknown") + "]"]
     if isinstance(state, dict):
@@ -1136,6 +1222,7 @@ for session in ordered:
     if opencode_bin:
         exported = export_session(opencode_bin, sid, session.get("directory"))
     if exported is not None:
+        exported = sanitize_session_export(exported)
         session_exports.append(exported)
         exported_title, exported_model_text, body_lines = render_export_data(exported)
         if exported_title:
@@ -1490,12 +1577,238 @@ def build_remote_preserve_command() -> str:
     return f"printf %s {payload} | base64 -d | bash -s"
 
 
+# Runs OpenCode in a private PTY so the exported history can be pasted into
+# the prompt as an editable draft. OpenCode's `--prompt` flag submits
+# immediately, which would trigger a fresh model request (and quota error) as
+# soon as the replacement Codespace opens. This wrapper proxies the SSH PTY
+# and injects the history with bracketed paste once OpenCode's TUI is active.
+REMOTE_DRAFT_LAUNCH_PY = r'''
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+import tty
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        view = view[written:]
+
+
+def read_winsize(fd):
+    try:
+        return fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+    except OSError:
+        return struct.pack("HHHH", 30, 100, 0, 0)
+
+
+def set_winsize(fd, size):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+
+
+def exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+READY_MARKER = b"Ask anything"
+READY_DELAY_SECONDS = 0.1
+FALLBACK_DELAY_SECONDS = 2.0
+
+
+def main():
+    draft_path = sys.argv[1] if len(sys.argv) > 1 else ""
+    fallback_prompt = sys.argv[2] if len(sys.argv) > 2 else ""
+    draft = ""
+    if draft_path:
+        try:
+            with open(draft_path, "r", encoding="utf-8", errors="replace") as handle:
+                draft = handle.read()
+        except OSError as exc:
+            print("error: could not read OpenCode draft: " + str(exc), file=sys.stderr)
+            return 1
+    elif fallback_prompt:
+        draft = fallback_prompt
+
+    command = ["opencode", "--standalone"]
+    if not draft:
+        os.execvp("opencode", command)
+    if not os.isatty(0) or not os.isatty(1):
+        print(
+            "error: OpenCode needs an interactive terminal to open with a draft",
+            file=sys.stderr,
+        )
+        return 1
+
+    outer_fd = 0
+    old_termios = None
+    try:
+        old_termios = termios.tcgetattr(outer_fd)
+        tty.setraw(outer_fd)
+    except termios.error:
+        old_termios = None
+
+    outer_size = read_winsize(outer_fd)
+    pid, master = pty.fork()
+    if pid == 0:
+        set_winsize(0, outer_size)
+        try:
+            os.execvp("opencode", command)
+        except Exception as exc:
+            print("error: could not launch OpenCode: " + str(exc), file=sys.stderr)
+            os._exit(127)
+
+    set_winsize(master, outer_size)
+    os.set_blocking(master, False)
+
+    def on_winch(signum, frame):
+        set_winsize(master, read_winsize(outer_fd))
+
+    stop = [False]
+
+    def on_stop(signum, frame):
+        stop[0] = True
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGHUP, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+
+    paste = ("\x1b[200~" + draft + "\x1b[201~").encode("utf-8")
+    pending = bytearray()
+    injected = False
+    seen_alt_at = None
+    ready_at = None
+    started_at = time.monotonic()
+    scan_tail = b""
+    status = None
+    try:
+        while status is None and not stop[0]:
+            now = time.monotonic()
+            if not injected:
+                if ready_at is not None and now - ready_at >= READY_DELAY_SECONDS:
+                    pending.extend(paste)
+                    injected = True
+                elif (
+                    seen_alt_at is not None
+                    and now - seen_alt_at >= FALLBACK_DELAY_SECONDS
+                ):
+                    pending.extend(paste)
+                    injected = True
+                elif seen_alt_at is None and now - started_at >= 20.0:
+                    pending.extend(paste)
+                    injected = True
+            read_fds = [master, outer_fd]
+            write_fds = [master] if pending else []
+            try:
+                ready_read, ready_write, _ = select.select(read_fds, write_fds, [], 0.05)
+            except InterruptedError:
+                continue
+            if master in ready_read:
+                try:
+                    data = os.read(master, 65536)
+                except BlockingIOError:
+                    data = None
+                except OSError:
+                    data = b""
+                if data:
+                    scan = scan_tail + data
+                    if seen_alt_at is None and b"\x1b[?1049h" in scan:
+                        seen_alt_at = time.monotonic()
+                    if ready_at is None and READY_MARKER in scan:
+                        ready_at = time.monotonic()
+                    scan_tail = scan[-64:]
+                    write_all(1, data)
+                elif data == b"":
+                    try:
+                        waited, status = os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        status = 0
+                    break
+            if outer_fd in ready_read:
+                try:
+                    data = os.read(outer_fd, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    pending.extend(data)
+                else:
+                    stop[0] = True
+            if master in ready_write and pending:
+                try:
+                    written = os.write(master, pending[:4096])
+                except (BlockingIOError, InterruptedError):
+                    written = 0
+                except OSError:
+                    written = 0
+                if written:
+                    del pending[:written]
+            try:
+                waited, waited_status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                waited, waited_status = pid, 0
+            if waited == pid:
+                status = waited_status
+                deadline = time.monotonic() + 0.1
+                while time.monotonic() < deadline:
+                    try:
+                        data = os.read(master, 65536)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not data:
+                        break
+                    write_all(1, data)
+                break
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+            try:
+                _, status = os.waitpid(pid, 0)
+            except ChildProcessError:
+                status = 0
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        if old_termios is not None:
+            try:
+                termios.tcsetattr(outer_fd, termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
+    return exit_code(status)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
 def build_launch_with_draft_command() -> str:
     history_path = f"$HOME/{HISTORY_FILENAME}"
     too_large_message = (
         f"OpenCode chat history is larger than {MAX_DRAFT_BYTES} bytes and could not be "
         f"pre-filled as a draft. It was saved to ~/{HISTORY_FILENAME}."
     )
+    launcher = base64.b64encode(REMOTE_DRAFT_LAUNCH_PY.encode("utf-8")).decode("ascii")
+    decode_launcher = f"python3 -c \"$(printf %s {launcher} | base64 -d)\""
     return (
         'export PATH="$HOME/.opencode/bin:$PATH"; '
         'repo_dir=""; '
@@ -1506,9 +1819,9 @@ def build_launch_with_draft_command() -> str:
         f'if [ -s "{history_path}" ]; then '
         f'history_size="$(wc -c < "{history_path}" | tr -d "[:space:]")"; '
         f'if [ "$history_size" -le {MAX_DRAFT_BYTES} ]; then '
-        f'exec opencode --prompt "$(cat "{history_path}")"; '
-        f'else exec opencode --prompt "{too_large_message}"; fi; '
-        "else exec opencode; fi"
+        f'exec {decode_launcher} "{history_path}" ""; '
+        f'else exec {decode_launcher} "" {shlex.quote(too_large_message)}; fi; '
+        "else exec opencode --standalone; fi"
     )
 
 
@@ -3608,6 +3921,7 @@ class DeleteScreen(Screen[None]):
                     "-c",
                     new_name,
                     "--",
+                    "-t",
                     build_launch_with_draft_remote_command(),
                 ]
             )
